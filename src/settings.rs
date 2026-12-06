@@ -738,6 +738,7 @@ impl Render for SettingsForm {
 /// Providers each service can use: (kind, id, example URL, example model). Ids match
 /// `Service::provider` and pick the API shape in `generate`.
 const PROVIDERS: &[(&str, &str, &str, &str)] = &[
+    ("speech", "fish", "https://api.fish.audio", "s3-pro"),
     ("speech", "openai", "https://api.openai.com/v1", "tts-1"),
     (
         "speech",

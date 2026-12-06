@@ -162,7 +162,7 @@ impl<'a> Api<'a> {
         let base = service.url.trim().trim_end_matches('/');
         // H3's paths start at the site root (`/v2/...`); a pasted `.../v1` is tolerated.
         let base = match service.provider() {
-            "h3" => base.strip_suffix("/v1").unwrap_or(base),
+            "h3" | "fish" => base.strip_suffix("/v1").unwrap_or(base),
             _ => base,
         };
         Self {
@@ -199,6 +199,13 @@ impl<'a> Api<'a> {
         } else {
             request.header("Authorization", format!("Bearer {key}"))
         };
+        // Fish Audio takes the model in a header; without one it bills a legacy model.
+        let model = self.service.model.trim();
+        let request = if self.service.provider() == "fish" && !model.is_empty() {
+            request.header("model", model)
+        } else {
+            request
+        };
         let response = request
             .send_json(body)
             .with_context(|| format!("calling {}{path}", self.base))?;
@@ -223,6 +230,14 @@ impl<'a> Api<'a> {
             "mimo" => {}
             "qwen" => return self.qwen_speech(request),
             "doubao" => return self.doubao_speech(request),
+            "fish" => {
+                // The voice is a Fish Audio voice model id; none uses the default voice.
+                let mut body = json!({ "text": request.prompt, "format": "mp3" });
+                if let Some(voice) = &request.voice {
+                    body["reference_id"] = json!(voice);
+                }
+                return bytes(self.post("/v1/tts", &body)?);
+            }
             _ => {
                 let body = self.with_model(json!({
                     "input": request.prompt,
@@ -677,6 +692,11 @@ mod tests {
                     .iter()
                     .find(|h| h.field.equiv("X-Api-Resource-Id"))
                     .map(|h| h.value.to_string());
+                let model = request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("model"))
+                    .map(|h| h.value.to_string());
                 let response = match (authed, request.url()) {
                     (_, file) if file.starts_with("/file/") => {
                         Response::from_data(file.as_bytes().to_vec())
@@ -695,6 +715,13 @@ mod tests {
                         let body: Value = serde_json::from_str(&body).unwrap();
                         assert_eq!(body["model"], "tts");
                         Response::from_data(b"ID3audio".to_vec())
+                    }
+                    (_, "/fish/v1/tts") => {
+                        assert_eq!(model.as_deref(), Some("s3-pro"));
+                        let body: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(body["text"], "hello");
+                        assert!(body.get("model").is_none());
+                        Response::from_data(b"ID3fish".to_vec())
                     }
                     (_, "/v1/images/generations") => {
                         let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNGdata");
@@ -848,6 +875,13 @@ mod tests {
         qwen.speech.provider = "qwen".into();
         let speech = generate(&qwen, &request("speech", Some("q.wav")), &dir).unwrap();
         assert_eq!(fs::read(&speech).unwrap(), b"/file/qwen.wav");
+
+        let mut fish = services.clone();
+        fish.speech.url = url.replace("/v1/", "/fish/v1");
+        fish.speech.provider = "fish".into();
+        fish.speech.model = "s3-pro".into();
+        let speech = generate(&fish, &request("speech", Some("f.mp3")), &dir).unwrap();
+        assert_eq!(fs::read(&speech).unwrap(), b"ID3fish");
 
         let mut doubao = services.clone();
         doubao.speech.url = url.replace("/v1/", "/doubao");

@@ -21,7 +21,7 @@ pub struct Config {
 /// One generation service: whose API it speaks, where it is, how to authenticate, which model.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Service {
-    /// `openai`, `mimo`, `doubao`, `qwen`, `ark`, `minimax` or `h3`; empty in older configs.
+    /// `openai`, `fish`, `mimo`, `doubao`, `qwen`, `ark`, `minimax` or `h3`; empty in older configs.
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
