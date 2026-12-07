@@ -53,6 +53,10 @@ objc2-avf-audio = { version = "0.3", default-features = false, features = ["std"
 
 [dev-dependencies]
 
+[build-dependencies]
+# Embeds the app icon into lumireel.exe on Windows.
+embed-resource = "3"
+
 [profile.dev]
 opt-level = 1
 

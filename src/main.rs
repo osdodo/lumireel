@@ -1499,6 +1499,20 @@ fn main() {
             }
         }
     }
+    // WebView2 otherwise writes its data next to the exe, which fails once the app is
+    // installed under Program Files; every webview then dies with ACCESS_DENIED.
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        if let Some(dir) = dirs::data_local_dir() {
+            // SAFETY: startup, before any other thread exists.
+            unsafe {
+                std::env::set_var(
+                    "WEBVIEW2_USER_DATA_FOLDER",
+                    dir.join("lumireel").join("webview"),
+                )
+            };
+        }
+    }
     env_logger::init();
     let config = Config::load();
     lumireel::i18n::init(config.locale.as_deref());

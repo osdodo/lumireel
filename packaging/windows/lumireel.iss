@@ -17,6 +17,7 @@ DefaultGroupName=lumireel
 UninstallDisplayIcon={app}\lumireel.exe
 OutputDir=..\..\dist
 OutputBaseFilename=lumireel-{#MyAppVersion}-windows-{#MyArch}
+SetupIconFile=..\..\assets\AppIcon.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
