@@ -1,3 +1,6 @@
+// Windows would otherwise give the GUI a console window on every launch.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
