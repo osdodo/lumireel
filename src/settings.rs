@@ -6,7 +6,7 @@ use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     group_box::GroupBoxVariant,
     h_flex,
@@ -24,7 +24,13 @@ use crate::{
     i18n, library,
 };
 
+mod homebrew;
+mod update;
+use homebrew::Homebrew;
+use update::Update;
+
 pub struct SettingsForm {
+    brew: Option<Homebrew>,
     locale: SharedString,
     library_dir: PathBuf,
     services: Services,
@@ -56,8 +62,12 @@ const KINDS: [(&str, Lucide); 3] = [
 ];
 
 impl SettingsForm {
-    pub fn new(_: &mut Window, _: &mut Context<Self>, config: &Config) -> Self {
+    pub fn new(_: &mut Window, cx: &mut Context<Self>, config: &Config) -> Self {
+        // An upgrade continues even when the settings dialog closes.
+        cx.default_global::<Update>();
+        cx.observe_global::<Update>(|_, cx| cx.notify()).detach();
         Self {
+            brew: Homebrew::detect(),
             locale: i18n::current().into(),
             library_dir: config.library_dir.clone(),
             services: config.services.clone(),
@@ -111,6 +121,47 @@ impl SettingsForm {
         });
     }
 
+    fn update_action(&self, cx: &mut App) {
+        let upgrade = match cx.global::<Update>() {
+            Update::Checking | Update::Installing => return,
+            Update::Installed(_, path) => {
+                cx.set_restart_path(path.clone());
+                return cx.restart();
+            }
+            Update::Available(version) | Update::UpgradeFailed(version, _) => {
+                let Some(brew) = self.brew.clone() else {
+                    return cx.open_url(&update::download_url(version));
+                };
+                Some((brew, version.clone()))
+            }
+            _ => None,
+        };
+        cx.set_global(if upgrade.is_some() {
+            Update::Installing
+        } else {
+            Update::Checking
+        });
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if let Some((brew, version)) = upgrade {
+                        return match brew.upgrade(&version) {
+                            Ok(v) if v >= version => Update::Installed(v, brew.app),
+                            Ok(_) => Update::Pending,
+                            Err(e) => Update::UpgradeFailed(version, format!("{e:#}")),
+                        };
+                    }
+                    update::check().unwrap_or_else(|err| {
+                        log::warn!("checking for updates: {err:#}");
+                        Update::Failed
+                    })
+                })
+                .await;
+            cx.update(|cx| cx.set_global(result));
+        })
+        .detach();
+    }
+
     fn general_page(&self, cx: &mut Context<Self>) -> SettingPage {
         let this = cx.entity();
         let languages = i18n::LANGUAGES
@@ -140,6 +191,47 @@ impl SettingsForm {
                 .on_click(move |_, _, _| library::reveal_in_file_manager(&dir))
         });
 
+        let form = cx.entity();
+        let update = cx.global::<Update>();
+        let busy = matches!(update, Update::Checking | Update::Installing);
+        let label = match update {
+            Update::Available(v) | Update::UpgradeFailed(v, _) if self.brew.is_some() => {
+                t!("settings.brew_upgrade", version = v.to_string()).to_string()
+            }
+            Update::Available(v) => t!("settings.upgrade", version = v.to_string()).to_string(),
+            Update::Installing => t!("settings.installing").to_string(),
+            Update::Installed(..) => t!("common.restart").to_string(),
+            _ => t!("settings.check_updates").to_string(),
+        };
+        let upgrade = SettingField::render(move |_, _, _| {
+            let form = form.clone();
+            Button::new("check-updates")
+                .small()
+                .label(label.clone())
+                .loading(busy)
+                .disabled(busy)
+                .on_click(move |_, _, cx| form.update(cx, |form, cx| form.update_action(cx)))
+        });
+        let mut version = format!("lumireel v{}", update::current());
+        if self.brew.is_some() {
+            version.push_str(" · Homebrew");
+        }
+        let status = match update {
+            Update::Current => t!("settings.up_to_date").to_string(),
+            Update::Failed => t!("settings.update_failed").to_string(),
+            Update::Pending => t!("settings.brew_pending").to_string(),
+            Update::UpgradeFailed(_, error) => {
+                t!("settings.upgrade_failed", error = error).to_string()
+            }
+            Update::Installed(v, _) => {
+                t!("settings.installed", version = v.to_string()).to_string()
+            }
+            _ => String::new(),
+        };
+        if !status.is_empty() {
+            version.push_str(&format!(" · {status}"));
+        }
+
         SettingPage::new(t!("settings.general").to_string())
             .icon(IconName::Settings)
             .resettable(false)
@@ -153,6 +245,10 @@ impl SettingsForm {
                     .item(
                         SettingItem::new(t!("settings.library").to_string(), reveal)
                             .description(self.library_dir.display().to_string()),
+                    )
+                    .item(
+                        SettingItem::new(t!("settings.version").to_string(), upgrade)
+                            .description(version),
                     ),
             )
     }
