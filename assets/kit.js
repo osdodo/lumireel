@@ -102,7 +102,11 @@ export async function video(src) {
       : 1;
     last = { time, reelT };
     clearTimeout(idle);
-    idle = setTimeout(() => el.pause(), 300); // the preview paused or moved on
+    idle = setTimeout(() => {
+      // A later shot reusing this clip must not infer its rate across the gap.
+      last = null;
+      el.pause();
+    }, 300);
     if (rate < 0.05 || rate > 4) {
       // A still frame or a jump: show the exact frame.
       if (!el.paused) el.pause();
