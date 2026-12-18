@@ -144,11 +144,17 @@ impl PreviewPanel {
             }
             match event {
                 SliderEvent::Change(SliderValue::Single(value)) => {
-                    this.scrubbing = true;
+                    // Clicks and accessibility steps seek once and need no drag release.
+                    this.scrubbing = cx.has_active_drag();
                     let t = *value * this.duration;
                     this.seek_to(t, cx);
                 }
-                SliderEvent::Release(_) => this.scrubbing = false,
+                SliderEvent::Release(_) if this.scrubbing => {
+                    this.scrubbing = false;
+                    this.webview.update(cx, |webview, _| {
+                        let _ = webview.evaluate_script("window.__fd && window.__fd.endScrub()");
+                    });
+                }
                 _ => {}
             }
         })
@@ -1360,7 +1366,10 @@ impl PreviewPanel {
         let t = t.clamp(0.0, self.duration.max(0.0));
         self.current_t = t;
         self.seek_seq += 1;
-        let script = format!("window.__fd && window.__fd.seek({t:.6}, {})", self.seek_seq);
+        let script = format!(
+            "window.__fd && window.__fd.seek({t:.6}, {}, {})",
+            self.seek_seq, self.scrubbing
+        );
         self.webview.update(cx, |webview, _| {
             let _ = webview.evaluate_script(&script);
         });

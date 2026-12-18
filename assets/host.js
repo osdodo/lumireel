@@ -346,10 +346,9 @@
         try {
           await drawFrame(duration);
         } catch {}
+        if (gen !== generation) break;
         currentT = duration;
-        playing = false;
-        generation++;
-        stopSounds();
+        stopPlayback();
         sendTime(true);
         send("ended", { seq: seekSeq });
         break;
@@ -358,9 +357,7 @@
       try {
         await drawFrame(target);
       } catch {
-        playing = false;
-        generation++;
-        stopSounds();
+        if (gen === generation) stopPlayback();
         break;
       }
       if (!playing || gen !== generation) break;
@@ -372,21 +369,35 @@
 
   async function play() {
     if (playing || !reel) return;
+    if (seekBusy || scrubbing) {
+      resumeAfterSeek = true;
+      return;
+    }
     if (currentT >= duration - 0.001) currentT = 0;
     showingCover = false;
+    await startPlayback();
+  }
+
+  function startPlayback() {
     playing = true;
     const gen = ++generation;
     const playStart = currentT;
     const realStart = realNow();
     startSounds(playStart, realStart, gen);
-    await playbackLoop(gen, playStart, realStart);
+    return playbackLoop(gen, playStart, realStart);
+  }
+
+  function stopPlayback() {
+    playing = false;
+    generation++;
+    window.dispatchEvent(new Event("lumireel-pause"));
+    stopSounds();
   }
 
   function pause() {
+    resumeAfterSeek = false;
     if (!playing) return;
-    playing = false;
-    generation++;
-    stopSounds();
+    stopPlayback();
     sendTime(true);
   }
 
@@ -395,17 +406,17 @@
   let seekWanted = null;
   let seekBusy = null;
   let resumeAfterSeek = false;
+  let scrubbing = false;
 
-  function seek(t, seq) {
+  function seek(t, seq, dragging = false) {
     if (seq != null) seekSeq = Number(seq) || 0;
     if (!reel) return Promise.resolve();
     showingCover = false;
     currentT = Math.max(0, Math.min(duration, Number(t) || 0));
+    scrubbing = dragging;
     if (playing) {
       resumeAfterSeek = true;
-      playing = false;
-      generation++;
-      stopSounds();
+      stopPlayback();
     }
     seekWanted = currentT;
     if (!seekBusy) seekBusy = drainSeeks();
@@ -424,14 +435,17 @@
     } finally {
       seekBusy = null;
     }
+    if (!scrubbing) endScrub();
+  }
+
+  // Release and the last frame can arrive in either order. Resume only after both.
+  function endScrub() {
+    scrubbing = false;
+    if (seekBusy) return;
     sendTime(true);
     if (resumeAfterSeek) {
       resumeAfterSeek = false;
-      playing = true;
-      const gen = ++generation;
-      const realStart = realNow();
-      startSounds(currentT, realStart, gen);
-      playbackLoop(gen, currentT, realStart);
+      startPlayback();
     }
   }
 
@@ -1011,6 +1025,7 @@
     play,
     pause,
     seek,
+    endScrub,
     clearRegion,
     reload(t, seq) {
       const url = new URL(location.href);

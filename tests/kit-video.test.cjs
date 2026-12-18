@@ -13,8 +13,10 @@ test('a reused preview clip starts playing on its first frame after idle', async
   };
   let now = 8000, idle;
   const kit = readFileSync(join(__dirname, '../assets/kit.js'), 'utf8');
+  const window = new EventTarget();
+  window.__fd = { playing: true };
   const video = vm.runInNewContext(kit.replace(/^export /gm, '') + '\nvideo', {
-    document: { createElement: () => el }, window: { __fd: { playing: true } },
+    document: { createElement: () => el }, window,
     location: { search: '' }, URLSearchParams, Date: { now: () => now },
     setTimeout(fn, ms) { if (ms === 300) idle = fn; }, clearTimeout() {},
   });
@@ -29,4 +31,6 @@ test('a reused preview clip starts playing on its first frame after idle', async
   now += 20;
   await clip.at(0.01);
   assert.equal(el.playbackRate, 0.5);
+  window.dispatchEvent(new Event('lumireel-pause'));
+  assert.equal(el.paused, true);
 });

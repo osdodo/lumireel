@@ -94,19 +94,22 @@ export async function video(src) {
   // cannot keep up. A paused preview seeks the element to the frame.
   let last = null;
   let idle = 0;
+  function stopClip() {
+    clearTimeout(idle);
+    window.removeEventListener("lumireel-pause", stopClip);
+    last = null;
+    el.pause();
+  }
   async function follow(time) {
     // The host freezes Date at the reel time being painted, so the speed is exact, not measured.
     const reelT = Date.now() / 1000;
     const rate = last && reelT > last.reelT
       ? Math.round(((time - last.time) / (reelT - last.reelT)) * 1000) / 1000
       : 1;
+    if (!last) window.addEventListener("lumireel-pause", stopClip);
     last = { time, reelT };
     clearTimeout(idle);
-    idle = setTimeout(() => {
-      // A later shot reusing this clip must not infer its rate across the gap.
-      last = null;
-      el.pause();
-    }, 300);
+    idle = setTimeout(stopClip, 300); // the shot moved on
     if (rate < 0.05 || rate > 4) {
       // A still frame or a jump: show the exact frame.
       if (!el.paused) el.pause();
@@ -115,7 +118,7 @@ export async function video(src) {
     if (el.playbackRate !== rate) el.playbackRate = rate;
     if (!el.paused && el.readyState >= 2 && Math.abs(el.currentTime - time) < 0.25) return el;
     await seek(time);
-    el.play().catch(() => {});
+    if (last && window.__fd.playing) el.play().catch(() => {});
     return el;
   }
 
@@ -156,8 +159,7 @@ export async function video(src) {
       const time = clamp(seconds, 0, Math.max(0, el.duration - 0.001));
       if (capturing) return exact(time);
       if (window.__fd && window.__fd.playing) return follow(time);
-      last = null;
-      if (!el.paused) el.pause();
+      if (last) stopClip();
       return seek(time);
     },
   };

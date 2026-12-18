@@ -54,7 +54,7 @@ async function preview(options = {}) {
     performance: { now: () => now },
     __LUMIREEL_NATIVE_AUDIO__: !!options.native,
     requestAnimationFrame: callback => { frames.push(callback); },
-    cancelAnimationFrame() {}, addEventListener() {},
+    cancelAnimationFrame() {}, addEventListener() {}, Event, dispatchEvent() {},
     HTMLCanvasElement: Canvas,
     document: {
       readyState: 'complete', head: element(), body: element(),
@@ -83,6 +83,46 @@ async function preview(options = {}) {
     },
   };
 }
+
+test('dragging resumes audio once after release and the last draw, in either order', async () => {
+  const p = await preview({ native: true });
+  const starts = () => p.messages.filter(m => m.type === 'audio-play');
+  await p.play();
+  await p.api.seek(3, 1, true);
+  await p.api.seek(5, 2, true);
+  assert.equal(starts().length, 1);
+  p.api.endScrub();
+  assert.equal(starts().at(-1).t, 5);
+  const last = p.api.seek(9, 3, true);
+  p.api.endScrub();
+  assert.equal(starts().length, 2);
+  await last;
+  assert.deepEqual(starts().map(m => m.t), [0, 5, 9]);
+});
+
+test('pausing during a seek cancels pending playback and dragging stays paused', async () => {
+  const p = await preview({ native: true });
+  await p.play();
+  const pending = p.api.seek(12, 1);
+  p.api.pause();
+  await pending;
+  assert.equal(p.api.playing, false);
+  await p.api.seek(13, 2, true);
+  p.api.endScrub();
+  assert.equal(p.api.playing, false);
+  assert.equal(p.api.time, 13);
+});
+
+test('a stale end frame cannot overwrite a newer seek', async () => {
+  const p = await preview({ native: true });
+  await p.play();
+  const ending = p.tick(30000);
+  await p.api.seek(4, 1);
+  await ending;
+  assert.equal(p.api.time, 4);
+  assert.equal(p.api.playing, true);
+  assert.ok(!p.messages.some(m => m.type === 'ended'));
+});
 
 test('Web Audio replays after a long idle without errors', async () => {
   const p = await preview();
