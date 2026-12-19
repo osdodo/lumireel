@@ -21,7 +21,7 @@ use crate::{
     terminal::{TermSession, TermSize, TermSpec, TerminalEvent, TerminalView},
 };
 
-const PRESETS: &[&str] = &["pi", "claude", "codex", "opencode", "$SHELL"];
+const PRESETS: &[&str] = &["pi", "claude", "codex", "opencode", "agy", "$SHELL"];
 
 pub struct AgentPanel {
     server: ServerHandle,

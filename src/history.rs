@@ -4,8 +4,9 @@
 //! sessions of one project, newest first, with a title and the command that re-enters them.
 //!
 //! The file layouts are Claude Code (`~/.claude/projects/<encoded-cwd>/<id>.jsonl`), Pi
-//! (`~/.pi/agent/sessions/--<encoded-cwd>--/*.jsonl`) and Codex's dated rollouts. OpenCode keeps
-//! its history in SQLite, so it is read through the same database its sessions live in.
+//! (`~/.pi/agent/sessions/--<encoded-cwd>--/*.jsonl`) and Codex's dated rollouts. OpenCode and
+//! Antigravity (`agy`) keep their history in SQLite, so they are read through the same databases
+//! their sessions live in.
 
 use std::{
     fs::{self, File},
@@ -35,6 +36,7 @@ pub enum SessionAgent {
     Pi,
     Codex,
     OpenCode,
+    Agy,
 }
 
 impl SessionAgent {
@@ -44,6 +46,7 @@ impl SessionAgent {
             Self::Pi => "pi",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Agy => "agy",
         }
     }
 
@@ -53,6 +56,7 @@ impl SessionAgent {
             Self::Pi => "Pi",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::Agy => "Antigravity",
         }
     }
 
@@ -62,6 +66,7 @@ impl SessionAgent {
             "pi" => Some(Self::Pi),
             "codex" => Some(Self::Codex),
             "opencode" => Some(Self::OpenCode),
+            "agy" => Some(Self::Agy),
             _ => None,
         }
     }
@@ -73,7 +78,7 @@ pub struct Session {
     pub agent: SessionAgent,
     /// The agent's own session id (the file stem for Pi, the `sessionId` record for Claude).
     pub id: String,
-    /// The transcript itself; for OpenCode, its database.
+    /// The transcript itself; for OpenCode and Antigravity, their database.
     pub path: PathBuf,
     /// The directory the agent worked in.
     pub cwd: PathBuf,
@@ -91,6 +96,8 @@ pub struct Roots {
     pub codex: PathBuf,
     /// OpenCode's SQLite database.
     pub opencode: PathBuf,
+    /// Antigravity CLI's SQLite database.
+    pub agy: PathBuf,
 }
 
 impl Roots {
@@ -104,6 +111,10 @@ impl Roots {
                 .join("share")
                 .join("opencode")
                 .join("opencode.db"),
+            agy: home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
         }
     }
 
@@ -125,6 +136,7 @@ pub fn list_in(roots: &Roots, project: &Path) -> Vec<Session> {
     sessions.extend(pi(roots, project));
     sessions.extend(codex(roots, project));
     sessions.extend(opencode(roots, project));
+    sessions.extend(agy(roots, project));
     sessions.sort_by(|left, right| {
         right
             .updated
@@ -160,6 +172,7 @@ pub fn resume_command(base: &str, session: &Session) -> String {
             quote(&session.path.to_string_lossy())
         ),
         SessionAgent::OpenCode => format!("{base} --session {}", quote(&session.id)),
+        SessionAgent::Agy => format!("{base} --resume {}", quote(&session.id)),
     }
 }
 
@@ -348,7 +361,7 @@ fn session(
 
 /// OpenCode's newest sessions for `project`, from its SQLite database.
 fn opencode(roots: &Roots, project: &Path) -> Vec<Session> {
-    let Some(connection) = open_opencode(&roots.opencode) else {
+    let Some(connection) = open_sqlite(&roots.opencode) else {
         return Vec::new();
     };
     let directory = project.to_string_lossy();
@@ -391,10 +404,130 @@ fn opencode(roots: &Roots, project: &Path) -> Vec<Session> {
         .collect()
 }
 
-/// A read-only connection to OpenCode's database. `None` when the agent has never run here, or
-/// when the database is locked in a way SQLite's read-only mode cannot recover from; both mean
+/// Antigravity CLI's newest sessions for `project`, from its SQLite database.
+fn agy(roots: &Roots, project: &Path) -> Vec<Session> {
+    let Some(connection) = open_sqlite(&roots.agy) else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = connection.prepare(
+        "select conversation_id, title, preview, workspace_uris, \
+                cast(unixepoch(last_modified_time, 'subsec') * 1000 as integer) \
+         from conversation_summaries \
+         where parent_conversation_id = '' \
+           and nesting_depth = 0 \
+           and killed = 0 \
+           and step_count > 0 \
+         order by last_modified_time desc",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut sessions = Vec::new();
+    for (id, title, preview, workspace_uris, updated) in rows.flatten() {
+        let Ok(uris) = serde_json::from_str::<Vec<String>>(&workspace_uris) else {
+            continue;
+        };
+        let Some(cwd) = uris
+            .iter()
+            .filter_map(|uri| file_uri_to_path(uri))
+            .find(|cwd| under(cwd, project))
+        else {
+            continue;
+        };
+        let (title, preview) = if !title.trim().is_empty() {
+            let title = one_line(&title, TITLE_CHARS);
+            let preview = (!preview.trim().is_empty())
+                .then(|| one_line(&preview, PREVIEW_CHARS))
+                .filter(|preview| preview != &title)
+                .unwrap_or_default();
+            (title, preview)
+        } else if !preview.trim().is_empty() {
+            (one_line(&preview, TITLE_CHARS), String::new())
+        } else {
+            (t!("history.untitled").to_string(), String::new())
+        };
+        sessions.push(Session {
+            agent: SessionAgent::Agy,
+            id,
+            path: roots.agy.clone(),
+            cwd,
+            title,
+            preview,
+            updated: from_millis(updated.unwrap_or(0)),
+        });
+        if sessions.len() >= LIMIT {
+            break;
+        }
+    }
+    sessions
+}
+
+/// Convert a `file://` workspace URI (possibly percent-encoded) to a local path.
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode(rest);
+    let bytes = decoded.as_bytes();
+    let path = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/')
+    {
+        &decoded[1..]
+    } else {
+        &decoded
+    };
+    Some(PathBuf::from(path))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// A read-only connection to an agent's SQLite database. `None` when the agent has never run here,
+/// or when the database is locked in a way SQLite's read-only mode cannot recover from; both mean
 /// the same thing to a scan: nothing to read.
-fn open_opencode(db: &Path) -> Option<rusqlite::Connection> {
+fn open_sqlite(db: &Path) -> Option<rusqlite::Connection> {
     if !db.is_file() {
         return None;
     }
@@ -403,7 +536,7 @@ fn open_opencode(db: &Path) -> Option<rusqlite::Connection> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
-    // OpenCode writes while it runs; a short wait reads the committed rows.
+    // The agent writes while it runs; a short wait reads the committed rows.
     let _ = connection.busy_timeout(std::time::Duration::from_secs(2));
     Some(connection)
 }
@@ -610,7 +743,7 @@ fn consume(
             let text = payload.get("content").and_then(texts);
             (role, text)
         }
-        SessionAgent::OpenCode => return,
+        SessionAgent::OpenCode | SessionAgent::Agy => return,
     };
 
     let Some(text) = text else {
@@ -908,6 +1041,90 @@ mod tests {
     }
 
     #[test]
+    fn agy_sessions_are_listed_from_the_database() {
+        let home = home("agy");
+        let project = Path::new("/Users/ada/Movies/lumireel/1962年-视频");
+        let db = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "create table conversation_summaries (
+                    conversation_id text primary key,
+                    title text not null default '',
+                    preview text not null default '',
+                    step_count integer not null default 0,
+                    last_modified_time datetime not null,
+                    workspace_uris text not null,
+                    parent_conversation_id text not null default '',
+                    nesting_depth integer not null default 0,
+                    killed numeric not null default false
+                );",
+            )
+            .unwrap();
+        let matching_uri =
+            r#"["file:///Users/ada/Movies/lumireel/1962%E5%B9%B4-%E8%A7%86%E9%A2%91"]"#;
+        let other_uri =
+            r#"["file:///Users/ada/Movies/lumireel/1962%E5%B9%B4-%E8%A7%86%E9%A2%91-2"]"#;
+        connection
+            .execute(
+                "insert into conversation_summaries values
+                 ('agy-1', '1962年视频', '1962年视频', 12, '2026-12-19 13:21:31.003223+00:00', ?1, '', 0, 0),
+                 ('agy-2', '', 'Make an intro', 2, '2026-12-19 13:20:00.5+00:00', ?1, '', 0, 0),
+                 ('agy-3', 'Custom title', 'Latest reply', 4, '2026-12-19 13:19:00+00:00', ?1, '', 0, 0),
+                 ('agy-sub', 'Subagent', 'Subagent', 5, '2026-12-19 13:22:00+00:00', ?1, 'agy-1', 1, 0),
+                 ('agy-empty', '', '', 0, '0001-01-01 00:00:00+00:00', ?1, '', 0, 0),
+                 ('agy-killed', 'Killed', 'Killed', 3, '2026-12-19 13:23:00+00:00', ?1, '', 0, 1),
+                 ('agy-other', 'Other project', 'Other', 5, '2026-12-19 13:24:00+00:00', ?2, '', 0, 0)",
+                [matching_uri, other_uri],
+            )
+            .unwrap();
+        drop(connection);
+
+        let sessions = list_in(&Roots::from_home(&home), project);
+        assert_eq!(sessions.len(), 3);
+
+        assert_eq!(sessions[0].agent, SessionAgent::Agy);
+        assert_eq!(sessions[0].id, "agy-1");
+        assert_eq!(sessions[0].cwd.as_path(), project);
+        assert_eq!(sessions[0].title, "1962年视频");
+        assert_eq!(sessions[0].preview, "");
+        assert_eq!(sessions[0].path, db);
+        assert_eq!(resume_command("agy", &sessions[0]), "agy --resume agy-1");
+
+        assert_eq!(sessions[1].id, "agy-2");
+        assert_eq!(sessions[1].title, "Make an intro");
+        assert_eq!(sessions[1].preview, "");
+
+        assert_eq!(sessions[2].id, "agy-3");
+        assert_eq!(sessions[2].title, "Custom title");
+        assert_eq!(sessions[2].preview, "Latest reply");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn file_uris_decode_to_local_paths() {
+        assert_eq!(
+            file_uri_to_path("file:///Users/ada/my%20code/%E4%B8%AD%E6%96%87"),
+            Some(PathBuf::from("/Users/ada/my code/中文"))
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/Users/ada/code"),
+            Some(PathBuf::from("/Users/ada/code"))
+        );
+        assert_eq!(
+            file_uri_to_path("file:///C:/Users/ada/code"),
+            Some(PathBuf::from("C:/Users/ada/code"))
+        );
+        assert_eq!(
+            file_uri_to_path("file:///c%3A/Users/ada/code"),
+            Some(PathBuf::from("c:/Users/ada/code"))
+        );
+        assert_eq!(file_uri_to_path("https://example.com/a"), None);
+    }
+
+    #[test]
     fn sessions_of_another_project_are_ignored() {
         let home = home("filter");
         let project = Path::new("/Users/ada/code/reel");
@@ -935,6 +1152,14 @@ mod tests {
         assert_eq!(
             agent_base("/opt/homebrew/bin/opencode", SessionAgent::OpenCode),
             "/opt/homebrew/bin/opencode"
+        );
+        assert_eq!(
+            agent_base("agy --model pro", SessionAgent::Agy),
+            "agy --model pro"
+        );
+        assert_eq!(
+            agent_base("claude --dangerously-skip-permissions", SessionAgent::Agy),
+            "agy"
         );
         assert_eq!(
             agent_base("claude --dangerously-skip-permissions", SessionAgent::Codex),

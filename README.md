@@ -38,9 +38,9 @@ previews and renders it.
   CLI on its `PATH` and project instructions (`AGENTS.md` / `CLAUDE.md`) installed for it.
 - **Point at what you mean** — select a time range or drag a box over the preview, and a precise
   reference is pasted into the agent's prompt.
-- **Session history** — the agent's own past sessions are read from Claude Code, Pi, Codex and
-  OpenCode, so a restart or an app quit does not lose the conversation; resume one from the history
-  button in the agent panel.
+- **Session history** — the agent's own past sessions are read from Claude Code, Pi, Codex,
+  OpenCode and Antigravity (`agy`), so a restart or an app quit does not lose the conversation;
+  resume one from the history button in the agent panel.
 - **Deterministic by design** — a video is a pure function of time, so any frame can be inspected,
   checked and re-rendered exactly.
 - **Live preview** — edits on disk are picked up automatically.
