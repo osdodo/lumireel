@@ -4274,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "lumireel"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
