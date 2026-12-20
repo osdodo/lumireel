@@ -35,7 +35,7 @@ use lumireel::{
     preview::{PreviewEvent, PreviewPanel},
     queue::{QueuePanel, QueuePanelEvent, TaskStage},
     server::{self, CaptureJob, QueueRequest, ServerHandle, WorkflowRequest},
-    settings::{SettingsChanged, SettingsForm},
+    settings::{InstallSkillSource, SettingsChanged, SettingsForm},
     ui::{dialog_footer, panel_header},
     watch,
     workflow_canvas::{CanvasPanel, WorkflowSaved},
@@ -773,6 +773,18 @@ impl LumiReel {
             }
             cx.notify();
         })
+        .detach();
+        cx.subscribe_in(
+            &form,
+            window,
+            |this, _, InstallSkillSource(source_path), window, cx| {
+                window.close_dialog(cx);
+                this.set_studio_open(true, window, cx);
+                this.studio.update(cx, |studio, cx| {
+                    studio.install_skill_source_via_agent(source_path, window, cx);
+                });
+            },
+        )
         .detach();
         window.open_dialog(cx, move |dialog, window, _| {
             // Roomy, but inside the window at its minimum size too.

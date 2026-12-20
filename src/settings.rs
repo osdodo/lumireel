@@ -22,6 +22,7 @@ use rust_i18n::t;
 use crate::{
     config::{Config, Service, Services, SpareService},
     i18n, library,
+    skills::{self, SkillInfo, SkillInventory},
 };
 
 mod homebrew;
@@ -36,6 +37,8 @@ pub struct SettingsForm {
     services: Services,
     /// The add/edit form, shown instead of the service list while open.
     editor: Option<Entity<ServiceEditor>>,
+    /// Installed agent skills shown in the Skills tab.
+    skills: SkillInventory,
     /// Last frame's window x of the groups' right edge and the title row's left: the add button is
     /// laid out from them.
     groups_right: Rc<Cell<Pixels>>,
@@ -46,7 +49,11 @@ pub struct SettingsForm {
 /// [`SettingsForm::services`].
 pub struct SettingsChanged;
 
+/// User picked a skill source folder or `.zip` archive to hand to the Agent for installation.
+pub struct InstallSkillSource(pub PathBuf);
+
 impl EventEmitter<SettingsChanged> for SettingsForm {}
+impl EventEmitter<InstallSkillSource> for SettingsForm {}
 
 /// Where a listed service lives in [`Services`].
 #[derive(Clone, Copy)]
@@ -70,6 +77,7 @@ impl SettingsForm {
             brew: Homebrew::detect(),
             locale: i18n::current().into(),
             library_dir: config.library_dir.clone(),
+            skills: SkillInventory::scan(&config.services),
             services: config.services.clone(),
             editor: None,
             groups_right: Rc::default(),
@@ -160,6 +168,144 @@ impl SettingsForm {
             cx.update(|cx| cx.set_global(result));
         })
         .detach();
+    }
+
+    fn refresh_skills(&mut self, cx: &mut Context<Self>) {
+        self.skills = SkillInventory::scan(&self.services);
+        cx.emit(SettingsChanged);
+        cx.notify();
+    }
+
+    fn pick_skill_dir(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t!("settings.skills_choose_dir").to_string().into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |_, cx| {
+                cx.emit(InstallSkillSource(path));
+            });
+        })
+        .detach();
+    }
+
+    fn skills_page(&self, cx: &mut Context<Self>) -> SettingPage {
+        let form = cx.entity();
+        let install_dir = skills::primary_install_dir();
+
+        let pick_button = {
+            let form = form.clone();
+            SettingField::render(move |_, _, _| {
+                let form = form.clone();
+                Button::new("install-skill-dir")
+                    .small()
+                    .primary()
+                    .icon(IconName::FolderOpen)
+                    .label(t!("settings.skills_choose_dir").to_string())
+                    .on_click(move |_, _, cx| {
+                        form.update(cx, |form, cx| form.pick_skill_dir(cx));
+                    })
+            })
+        };
+
+        let installed: Vec<SkillInfo> = self.skills.all_skills().into_iter().cloned().collect();
+        let count = installed.len();
+        let dir_for_open = install_dir.clone();
+        let form_refresh = form.clone();
+        let list_header = SettingItem::render(move |_, _, cx| {
+            let dir = dir_for_open.clone();
+            let form_refresh = form_refresh.clone();
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(Lucide::Layers)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .font_semibold()
+                                .child(t!("settings.skills_installed_heading").to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(count.to_string()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("open-skills-root")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::FolderOpen)
+                                .label(i18n::reveal())
+                                .on_click(move |_, _, _| {
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    library::reveal_in_file_manager(&dir);
+                                }),
+                        )
+                        .child(
+                            Button::new("refresh-settings-skills")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .tooltip(t!("studio.refresh_skills").to_string())
+                                .on_click(move |_, _, cx| {
+                                    form_refresh.update(cx, |form, cx| form.refresh_skills(cx));
+                                }),
+                        ),
+                )
+        });
+
+        let mut list_group = SettingGroup::new()
+            .variant(GroupBoxVariant::Normal)
+            .item(list_header);
+        if installed.is_empty() {
+            list_group = list_group.item(SettingItem::render(|_, _, cx| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("settings.skills_empty").to_string())
+            }));
+        } else {
+            list_group = list_group.items(installed.into_iter().enumerate().map(|(idx, info)| {
+                SettingItem::render(move |_, _, cx| skill_row(idx, &info, cx))
+            }));
+        }
+
+        SettingPage::new(t!("settings.skills").to_string())
+            .icon(Lucide::Layers)
+            .description(t!("settings.skills_hint").to_string())
+            .resettable(false)
+            .group(
+                SettingGroup::new().item(
+                    SettingItem::new(
+                        t!("settings.skills_import_title").to_string(),
+                        pick_button,
+                    )
+                    .description(t!("settings.skills_import_desc").to_string()),
+                ),
+            )
+            .group(list_group)
     }
 
     fn general_page(&self, cx: &mut Context<Self>) -> SettingPage {
@@ -373,6 +519,68 @@ fn measure(cell: Rc<Cell<Pixels>>, edge: fn(&Bounds<Pixels>) -> Pixels) -> impl 
     )
     .absolute()
     .size_full()
+}
+
+/// Compact one-row summary of an installed skill in Settings → Skills.
+fn skill_row(idx: usize, info: &SkillInfo, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let is_core = info.is_video_skill();
+    let path_reveal = info.path.clone();
+    let sources_text = info.sources.join(" · ");
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .child(
+                    Icon::new(if is_core {
+                        Lucide::Sparkles
+                    } else {
+                        Lucide::Layers
+                    })
+                    .xsmall()
+                    .text_color(if is_core { theme.primary } else { muted }),
+                )
+                .child(div().text_sm().font_medium().child(info.name.clone()))
+                .when(is_core, |row| {
+                    row.child(
+                        Tag::success()
+                            .outline()
+                            .small()
+                            .child(t!("settings.skills_core").to_string()),
+                    )
+                })
+                .when(!sources_text.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .truncate()
+                            .child(sources_text),
+                    )
+                }),
+        )
+        .child(
+            Button::new(("skill-reveal", idx))
+                .xsmall()
+                .ghost()
+                .icon(IconName::FolderOpen)
+                .tooltip(i18n::reveal())
+                .on_click(move |_, _, _| library::reveal_in_file_manager(&path_reveal)),
+        )
 }
 
 /// A service at a glance, with its on switch, edit and delete.
@@ -826,7 +1034,8 @@ impl Render for SettingsForm {
                 .sidebar_width(px(180.))
                 .with_group_variant(GroupBoxVariant::Outline)
                 .page(general)
-                .page(self.services_page(cx)),
+                .page(self.services_page(cx))
+                .page(self.skills_page(cx)),
         )
     }
 }

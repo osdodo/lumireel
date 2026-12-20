@@ -146,6 +146,23 @@ impl SkillInventory {
         }
     }
 
+    /// All discovered skills in display order (primary video skill, publish skill, companions, others).
+    pub fn all_skills(&self) -> Vec<&SkillInfo> {
+        let mut out = Vec::new();
+        if let Some(s) = &self.video_skill {
+            out.push(s);
+        }
+        if let Some(s) = &self.publish_skill {
+            out.push(s);
+        }
+        if let Some(s) = &self.ego_browser {
+            out.push(s);
+        }
+        out.extend(self.companions.iter());
+        out.extend(self.others.iter());
+        out
+    }
+
     /// Names of video-making skills available for tasks (`lumireel-video` first).
     pub fn video_skill_names(&self) -> Vec<String> {
         let mut names = Vec::new();
@@ -355,6 +372,12 @@ fn git_short_rev(dir: &Path) -> Option<String> {
     }
     let rev = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!rev.is_empty()).then_some(rev)
+}
+
+/// Primary directory where agent skills are installed by default.
+pub fn primary_install_dir() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    home.join(".agents").join("skills")
 }
 
 fn command_available(bin: &str, args: &[&str]) -> bool {

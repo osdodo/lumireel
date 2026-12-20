@@ -461,10 +461,56 @@ impl QueuePanel {
 
     fn paste_into_planner(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.viewing_worker = None;
+        self.planner_history_open = false;
         if let Some(view) = &self.planner_terminal {
             view.read(cx).insert_text(text);
             let focus = view.read(cx).focus_handle().clone();
             focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Hand a skill source directory or `.zip` archive to the Planner Agent terminal so the agent
+    /// can read its README.md and install every skill inside it into the local agent skill folders.
+    pub fn install_skill_source_via_agent(
+        &mut self,
+        source_path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.viewing_worker = None;
+        self.planner_history_open = false;
+        let fresh = self.planner_terminal.is_none();
+        if fresh {
+            self.start_planner(window, cx);
+        }
+        let prompt = if source_path.is_dir() {
+            format!(
+                "请帮我安装这个技能源码目录：{}\n请先查看其中的 README.md 和 skills/ 目录，按说明把所有技能安装并链接到本机对应的 Agent 技能目录（如 ~/.agents/skills、~/.claude/skills 等），完成后告诉我安装结果。",
+                source_path.display()
+            )
+        } else {
+            format!(
+                "请帮我安装这个技能源码压缩包：{}\n请先解压查看其中的 README.md 和 skills/ 目录，按说明把所有技能安装并链接到本机对应的 Agent 技能目录（如 ~/.agents/skills、~/.claude/skills 等），完成后告诉我安装结果。",
+                source_path.display()
+            )
+        };
+        if let Some(view) = self.planner_terminal.clone() {
+            if fresh {
+                self._planner_handoff_submit = Some(cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(2500))
+                        .await;
+                    let _ = view.update(cx, |v, _| {
+                        if v.exit_status().is_none() {
+                            v.submit_text(&prompt);
+                        }
+                    });
+                }));
+            } else {
+                view.read(cx).submit_text(&prompt);
+            }
+            self.focus_terminal(window, cx);
         }
         cx.notify();
     }
@@ -2211,58 +2257,193 @@ impl QueuePanel {
             );
 
         let details = self.skills_expanded.then(|| {
+            let companions = &self.inventory.companions;
             v_flex()
                 .gap_2()
                 .pt_2()
                 .border_t_1()
                 .border_color(theme.border)
                 .when_some(video, |el, s| {
+                    let genres_label = clean_field_label(&t!("studio.skill_genres"));
+                    let companions_label = clean_field_label(&t!("studio.companion_skills"));
+                    let scripts_label = clean_field_label(&t!("studio.skill_scripts"));
+                    let max_left_chars = [
+                        (!s.genres.is_empty()).then_some(genres_label.chars().count()),
+                        (!companions.is_empty()).then_some(companions_label.chars().count()),
+                        (companions.is_empty() && !s.scripts.is_empty())
+                            .then_some(scripts_label.chars().count()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .max()
+                    .unwrap_or(4);
+                    let label_col_w = if max_left_chars <= 6 {
+                        px(60.)
+                    } else {
+                        px(108.)
+                    };
+                    let has_body = !s.genres.is_empty()
+                        || !companions.is_empty()
+                        || !s.scripts.is_empty();
+
                     el.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{} · {}", s.path.display(), s.sources.join(", "))),
+                        v_flex()
+                            .w_full()
+                            .px_3p5()
+                            .py_2p5()
+                            .gap_2p5()
+                            .rounded(theme.radius_lg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background.opacity(0.85))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .items_center()
+                                    .justify_between()
+                                    .when(has_body, |row| {
+                                        row.pb_2()
+                                            .border_b_1()
+                                            .border_color(theme.border.opacity(0.6))
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                Icon::new(Lucide::FolderOpen)
+                                                    .xsmall()
+                                                    .flex_none()
+                                                    .text_color(muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(theme.foreground.opacity(0.8))
+                                                    .child(tidy_home_path(&s.path)),
+                                            ),
+                                    )
+                                    .when(!s.sources.is_empty(), |row| {
+                                        row.child(
+                                            h_flex().flex_none().gap_1p5().items_center().children(
+                                                s.sources.iter().map(|src| {
+                                                    h_flex()
+                                                        .flex_none()
+                                                        .h(px(20.))
+                                                        .px_1p5()
+                                                        .items_center()
+                                                        .rounded(px(4.))
+                                                        .border_1()
+                                                        .border_color(theme.border.opacity(0.75))
+                                                        .bg(theme.muted.opacity(0.35))
+                                                        .text_size(px(11.))
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_color(muted)
+                                                        .child(src.clone())
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                            .when(!s.genres.is_empty(), |card| {
+                                card.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .w(label_col_w)
+                                                .flex_none()
+                                                .pt(px(3.))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(genres_label.clone()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .children(s.genres.iter().map(|g| {
+                                                    skill_detail_pill(
+                                                        short_genre_label(g),
+                                                        false,
+                                                        theme,
+                                                    )
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(!companions.is_empty() || !s.scripts.is_empty(), |card| {
+                                let (left_label, left_items): (String, Vec<String>) =
+                                    if !companions.is_empty() {
+                                        (
+                                            companions_label.clone(),
+                                            companions.iter().map(|c| c.name.clone()).collect(),
+                                        )
+                                    } else {
+                                        (scripts_label.clone(), s.scripts.clone())
+                                    };
+                                let show_inline_scripts =
+                                    !companions.is_empty() && !s.scripts.is_empty();
+
+                                card.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .w(label_col_w)
+                                                .flex_none()
+                                                .pt(px(3.))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(left_label),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .children(left_items.into_iter().map(|item| {
+                                                    skill_detail_pill(item, true, theme)
+                                                }))
+                                                .when(show_inline_scripts, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .mx_1()
+                                                            .w(px(1.))
+                                                            .h(px(14.))
+                                                            .bg(theme.border),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .mr_1()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(scripts_label.clone()),
+                                                    )
+                                                    .children(s.scripts.iter().map(|sc| {
+                                                        skill_detail_pill(sc.clone(), true, theme)
+                                                    }))
+                                                }),
+                                        ),
+                                )
+                            }),
                     )
-                    .when(!s.description.is_empty(), |el| {
-                        el.child(div().text_xs().child(s.description.clone()))
-                    })
-                    .when(!s.genres.is_empty(), |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .flex_wrap()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(t!("studio.skill_genres").to_string()),
-                                )
-                                .children(
-                                    s.genres
-                                        .iter()
-                                        .map(|g| Tag::secondary().small().child(g.clone())),
-                                ),
-                        )
-                    })
-                    .when(!s.scripts.is_empty(), |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(t!("studio.skill_scripts").to_string()),
-                                )
-                                .children(
-                                    s.scripts
-                                        .iter()
-                                        .map(|sc| Tag::secondary().outline().small().child(sc.clone())),
-                                ),
-                        )
-                    })
                 })
                 .when(video.is_none(), |el| {
                     let copied = self.wechat_copied;
@@ -2417,7 +2598,7 @@ impl QueuePanel {
                             ),
                     )
                 })
-                .when(!self.inventory.companions.is_empty(), |el| {
+                .when(video.is_none() && !companions.is_empty(), |el| {
                     el.child(
                         h_flex()
                             .px_1()
@@ -2432,10 +2613,9 @@ impl QueuePanel {
                                     .child(t!("studio.companion_skills").to_string()),
                             )
                             .children(
-                                self.inventory
-                                    .companions
+                                companions
                                     .iter()
-                                    .map(|c| Tag::secondary().small().child(c.name.clone())),
+                                    .map(|c| skill_detail_pill(c.name.clone(), true, theme)),
                             ),
                     )
                 })
@@ -3899,6 +4079,66 @@ fn stage_status_text(stage: TaskStage) -> String {
         TaskStage::Draft => "studio.stage_draft",
     };
     t!(key).to_string()
+}
+
+/// Crisp, flat metadata pill used inside the expanded skill details card.
+fn skill_detail_pill(
+    label: impl Into<SharedString>,
+    mono: bool,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    let label = label.into();
+    h_flex()
+        .flex_none()
+        .h(px(22.))
+        .px_2()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme.border.opacity(0.85))
+        .bg(theme.muted.opacity(0.28))
+        .text_xs()
+        .text_color(theme.foreground.opacity(0.88))
+        .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
+        .child(label)
+        .into_any_element()
+}
+
+/// Shortens a filesystem path by replacing the user's home directory prefix with `~`.
+fn tidy_home_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return if rel.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", rel.display())
+            };
+        }
+    }
+    path.display().to_string()
+}
+
+/// Strips trailing duration/meta parentheticals like ` (30–60 s)` or ` (2–3 min, often no narration)`
+/// so genre pills stay concise and scannable.
+fn short_genre_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some(body) = trimmed.strip_suffix(close) {
+            if let Some(idx) = body.rfind(open) {
+                let head = body[..idx].trim();
+                if !head.is_empty() {
+                    return head.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Strips trailing colons (`:` / `：`) from localized field labels for tabular alignment.
+fn clean_field_label(raw: &str) -> String {
+    raw.trim_end_matches(|c: char| c == ':' || c == '：' || c.is_whitespace())
+        .to_string()
 }
 
 fn clip_text(text: &str, max_chars: usize) -> String {
