@@ -2484,8 +2484,7 @@ impl QueuePanel {
                     let max_left_chars = [
                         (!s.genres.is_empty()).then_some(genres_label.chars().count()),
                         (!companions.is_empty()).then_some(companions_label.chars().count()),
-                        (companions.is_empty() && !s.scripts.is_empty())
-                            .then_some(scripts_label.chars().count()),
+                        (!s.scripts.is_empty()).then_some(scripts_label.chars().count()),
                     ]
                     .into_iter()
                     .flatten()
@@ -2598,19 +2597,7 @@ impl QueuePanel {
                                         ),
                                 )
                             })
-                            .when(!companions.is_empty() || !s.scripts.is_empty(), |card| {
-                                let (left_label, left_items): (String, Vec<String>) =
-                                    if !companions.is_empty() {
-                                        (
-                                            companions_label.clone(),
-                                            companions.iter().map(|c| c.name.clone()).collect(),
-                                        )
-                                    } else {
-                                        (scripts_label.clone(), s.scripts.clone())
-                                    };
-                                let show_inline_scripts =
-                                    !companions.is_empty() && !s.scripts.is_empty();
-
+                            .when(!companions.is_empty(), |card| {
                                 card.child(
                                     h_flex()
                                         .w_full()
@@ -2623,7 +2610,7 @@ impl QueuePanel {
                                                 .pt(px(3.))
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child(left_label),
+                                                .child(companions_label.clone()),
                                         )
                                         .child(
                                             h_flex()
@@ -2632,28 +2619,37 @@ impl QueuePanel {
                                                 .gap_1p5()
                                                 .flex_wrap()
                                                 .items_center()
-                                                .children(left_items.into_iter().map(|item| {
-                                                    skill_detail_pill(item, true, theme)
-                                                }))
-                                                .when(show_inline_scripts, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .mx_1()
-                                                            .w(px(1.))
-                                                            .h(px(14.))
-                                                            .bg(theme.border),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .mr_1()
-                                                            .text_xs()
-                                                            .text_color(muted)
-                                                            .child(scripts_label.clone()),
-                                                    )
-                                                    .children(s.scripts.iter().map(|sc| {
-                                                        skill_detail_pill(sc.clone(), true, theme)
-                                                    }))
-                                                }),
+                                                .children(companions.iter().map(|c| {
+                                                    skill_detail_pill(c.name.clone(), true, theme)
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(!s.scripts.is_empty(), |card| {
+                                card.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .w(label_col_w)
+                                                .flex_none()
+                                                .pt(px(3.))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(scripts_label.clone()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .children(s.scripts.iter().map(|sc| {
+                                                    skill_detail_pill(sc.clone(), true, theme)
+                                                })),
                                         ),
                                 )
                             }),

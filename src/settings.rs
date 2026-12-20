@@ -2,7 +2,7 @@
 //! speech, image and video generation. Every edit takes effect at once: the form emits
 //! [`SettingsChanged`] and the app applies and saves it.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
@@ -39,6 +39,8 @@ pub struct SettingsForm {
     editor: Option<Entity<ServiceEditor>>,
     /// Installed agent skills shown in the Skills tab.
     skills: SkillInventory,
+    wechat_copied: bool,
+    _copy_reset: Option<Task<()>>,
     /// Last frame's window x of the groups' right edge and the title row's left: the add button is
     /// laid out from them.
     groups_right: Rc<Cell<Pixels>>,
@@ -78,6 +80,8 @@ impl SettingsForm {
             locale: i18n::current().into(),
             library_dir: config.library_dir.clone(),
             skills: SkillInventory::scan(&config.services),
+            wechat_copied: false,
+            _copy_reset: None,
             services: config.services.clone(),
             editor: None,
             groups_right: Rc::default(),
@@ -173,6 +177,21 @@ impl SettingsForm {
     fn refresh_skills(&mut self, cx: &mut Context<Self>) {
         self.skills = SkillInventory::scan(&self.services);
         cx.emit(SettingsChanged);
+        cx.notify();
+    }
+
+    fn copy_wechat_id(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string("_matrix".to_string()));
+        self.wechat_copied = true;
+        self._copy_reset = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.wechat_copied = false;
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -292,20 +311,165 @@ impl SettingsForm {
             }));
         }
 
-        SettingPage::new(t!("settings.skills").to_string())
+        let missing_core = self.skills.video_skill.is_none();
+        let wechat_copied = self.wechat_copied;
+        let form_copy = form.clone();
+
+        let mut page = SettingPage::new(t!("settings.skills").to_string())
             .icon(Lucide::Layers)
             .description(t!("settings.skills_hint").to_string())
-            .resettable(false)
-            .group(
-                SettingGroup::new().item(
-                    SettingItem::new(
-                        t!("settings.skills_import_title").to_string(),
-                        pick_button,
-                    )
-                    .description(t!("settings.skills_import_desc").to_string()),
-                ),
-            )
-            .group(list_group)
+            .resettable(false);
+
+        if missing_core {
+            page = page.group(
+                SettingGroup::new()
+                    .variant(GroupBoxVariant::Normal)
+                    .item(SettingItem::render(move |_, _, cx| {
+                        let theme = cx.theme();
+                        let muted = theme.muted_foreground;
+                        let form_copy = form_copy.clone();
+                        v_flex()
+                            .w_full()
+                            .p_3p5()
+                            .gap_3()
+                            .rounded(theme.radius_lg)
+                            .border_1()
+                            .border_color(theme.warning.opacity(0.35))
+                            .bg(theme.sidebar.opacity(0.55))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size_8()
+                                            .rounded(theme.radius)
+                                            .border_1()
+                                            .border_color(theme.warning.opacity(0.35))
+                                            .bg(theme.warning.opacity(0.12))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(Lucide::Sparkles)
+                                                    .small()
+                                                    .text_color(theme.warning),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .child(
+                                                        t!("studio.skill_missing_title")
+                                                            .to_string(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(
+                                                        t!("studio.skill_missing_desc").to_string(),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .pt_2p5()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_t_1()
+                                    .border_color(theme.border.opacity(0.65))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(t!("studio.skill_contact_title").to_string()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .h(px(32.))
+                                            .pl_2p5()
+                                            .pr_1()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded(theme.radius)
+                                            .bg(theme.muted.opacity(0.45))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(
+                                                        t!("studio.skill_contact_wechat")
+                                                            .to_string(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(theme.foreground)
+                                                    .child("_matrix"),
+                                            )
+                                            .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+                                            .child(
+                                                Button::new("settings-copy-wechat-id")
+                                                    .flex_none()
+                                                    .xsmall()
+                                                    .map(|btn| {
+                                                        if wechat_copied {
+                                                            btn.outline()
+                                                        } else {
+                                                            btn.primary()
+                                                        }
+                                                    })
+                                                    .icon(IconName::Copy)
+                                                    .label(
+                                                        t!(if wechat_copied {
+                                                            "studio.skill_copied"
+                                                        } else {
+                                                            "studio.skill_copy_wechat"
+                                                        })
+                                                        .to_string(),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        form_copy.update(cx, |form, cx| {
+                                                            form.copy_wechat_id(cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                    })),
+            );
+        }
+
+        page.group(
+            SettingGroup::new().item(
+                SettingItem::new(
+                    t!("settings.skills_import_title").to_string(),
+                    pick_button,
+                )
+                .description(t!("settings.skills_import_desc").to_string()),
+            ),
+        )
+        .group(list_group)
     }
 
     fn general_page(&self, cx: &mut Context<Self>) -> SettingPage {
