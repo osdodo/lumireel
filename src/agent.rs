@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
+    fs,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::Duration,
 };
 
 use gpui_kit::component::{
@@ -17,11 +18,13 @@ use rust_i18n::t;
 
 use crate::{
     history, library,
+    queue::runner::worker_launch_command,
     server::ServerHandle,
+    session_history::{SessionHistoryEvent, SessionHistoryView},
     terminal::{TermSession, TermSize, TermSpec, TerminalEvent, TerminalView},
 };
 
-const PRESETS: &[&str] = &["pi", "claude", "codex", "opencode", "agy", "$SHELL"];
+pub const PRESETS: &[&str] = &["pi", "claude", "codex", "opencode", "agy", "$SHELL"];
 
 pub struct AgentPanel {
     server: ServerHandle,
@@ -32,6 +35,10 @@ pub struct AgentPanel {
     sessions: HashMap<PathBuf, Entity<TerminalView>>,
     active: Option<PathBuf>,
     error: Option<String>,
+    /// Toggleable `syro`-style session history manager for the active project.
+    history_open: bool,
+    history_view: Option<Entity<SessionHistoryView>>,
+    _handoff_submit: Option<Task<()>>,
 }
 
 impl AgentPanel {
@@ -43,7 +50,71 @@ impl AgentPanel {
             sessions: HashMap::new(),
             active: None,
             error: None,
+            history_open: false,
+            history_view: None,
+            _handoff_submit: None,
         }
+    }
+
+    pub fn sync_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &self.history_view {
+            view.update(cx, |v, cx| v.sync_locale(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn ensure_history_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SessionHistoryView> {
+        if let Some(view) = &self.history_view {
+            return view.clone();
+        }
+        let view = cx.new(|cx| SessionHistoryView::new(window, cx));
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &SessionHistoryEvent, window, cx| match event {
+                SessionHistoryEvent::Resume(session) => {
+                    this.history_open = false;
+                    if let Some(dir) = this.active.clone() {
+                        this.resume_session(&dir, session, window, cx);
+                    }
+                    cx.notify();
+                }
+                SessionHistoryEvent::StartWithHandoff(session, seed) => {
+                    this.history_open = false;
+                    if let Some(dir) = this.active.clone() {
+                        this.start_with_handoff(&dir, session, seed, window, cx);
+                    }
+                    cx.notify();
+                }
+                SessionHistoryEvent::Close => {
+                    this.history_open = false;
+                    this.focus_active(window, cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        self.history_view = Some(view.clone());
+        view
+    }
+
+    fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.active.clone() else {
+            return;
+        };
+        if self.history_open {
+            self.history_open = false;
+            self.focus_active(window, cx);
+        } else {
+            let view = self.ensure_history_view(window, cx);
+            view.update(cx, |v, cx| v.open_for(&dir, window, cx));
+            self.history_open = true;
+        }
+        cx.notify();
     }
 
     pub fn command(&self) -> &str {
@@ -100,7 +171,13 @@ impl AgentPanel {
         if !self.sessions.contains_key(dir) {
             self.start(dir, window, cx);
         }
-        self.focus_active(window, cx);
+        if self.history_open
+            && let Some(view) = self.history_view.clone()
+        {
+            view.update(cx, |v, cx| v.open_for(dir, window, cx));
+        } else {
+            self.focus_active(window, cx);
+        }
     }
 
     fn restart_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -142,13 +219,13 @@ impl AgentPanel {
                 return;
             }
         };
-        let view = cx.new(|cx| TerminalView::new(cx, session));
+        let view = cx.new(|cx| TerminalView::new_for_agent(cx, session, command));
         let dir_for_events = dir.to_path_buf();
         cx.subscribe_in(
             &view,
             window,
             move |this, _, event: &TerminalEvent, window, cx| match event {
-                TerminalEvent::Exited(_) => cx.notify(),
+                TerminalEvent::Exited(_) | TerminalEvent::StatusChanged { .. } => cx.notify(),
                 TerminalEvent::RestartRequested => {
                     this.start(&dir_for_events, window, cx);
                     this.focus_active(window, cx);
@@ -177,6 +254,46 @@ impl AgentPanel {
         self.commands.insert(dir.to_path_buf(), base.clone());
         let command = history::resume_command(&base, session);
         self.start_with(dir, &command, window, cx);
+        self.focus_active(window, cx);
+    }
+
+    /// Start a fresh session with `session`'s agent, carrying over a compact context handoff
+    /// written to `.reel/handoff.md`.
+    fn start_with_handoff(
+        &mut self,
+        dir: &Path,
+        session: &history::Session,
+        seed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.command_for(dir);
+        let base = history::agent_base(&current, session.agent);
+        if let Err(error) = library::save_agent(dir, &base) {
+            self.error = Some(format!("could not save the agent: {error}"));
+        }
+        self.commands.insert(dir.to_path_buf(), base.clone());
+        let reel_dir = dir.join(".reel");
+        let _ = fs::create_dir_all(&reel_dir);
+        let _ = fs::write(reel_dir.join("handoff.md"), seed);
+        let prompt = "请阅读 .reel/handoff.md，承接上一次会话的上下文继续当前工作。";
+        let (launch_cmd, needs_pty_submit) = worker_launch_command(&base, prompt);
+        self.start_with(dir, &launch_cmd, window, cx);
+        if needs_pty_submit
+            && let Some(view) = self.sessions.get(dir).cloned()
+        {
+            let text = prompt.to_string();
+            self._handoff_submit = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2500))
+                    .await;
+                let _ = view.update(cx, |view, _| {
+                    if view.exit_status().is_none() {
+                        view.submit_text(&text);
+                    }
+                });
+            }));
+        }
         self.focus_active(window, cx);
     }
 
@@ -233,68 +350,17 @@ impl Render for AgentPanel {
         let exited = active.as_deref().is_some_and(|dir| self.is_exited(dir, cx));
         let error = self.error.clone();
         let history_button = {
-            let weak = weak.clone();
             let dir = active.clone();
+            let open = self.history_open;
             Button::new("history")
                 .xsmall()
-                .ghost()
+                .map(|btn| if open { btn.primary() } else { btn.ghost() })
                 .icon(IconName::Inbox)
                 .tooltip(t!("agent.history").to_string())
                 .disabled(dir.is_none())
-                .dropdown_menu(move |mut menu, _, _| {
-                    let Some(dir) = dir.clone() else {
-                        return menu;
-                    };
-                    let sessions = history::list(&dir);
-                    let now = SystemTime::now();
-                    if sessions.is_empty() {
-                        return menu.item(
-                            PopupMenuItem::new(t!("agent.no_history").to_string()).disabled(true),
-                        );
-                    }
-                    for session in sessions {
-                        let weak = weak.clone();
-                        let dir = dir.clone();
-                        let title = session.title.clone();
-                        let preview = session.preview.clone();
-                        let meta = format!(
-                            "{} · {}",
-                            session.agent.display(),
-                            library::ago(session.updated, now)
-                        );
-                        let session_for_click = session;
-                        let item = PopupMenuItem::element(move |_, cx| {
-                            v_flex()
-                                .w(px(320.))
-                                .gap_0p5()
-                                .child(div().text_sm().truncate().child(title.clone()))
-                                .when(!preview.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(preview.clone()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(meta.clone()),
-                                )
-                        })
-                        .on_click(move |_, window, cx| {
-                            if let Some(this) = weak.upgrade() {
-                                this.update(cx, |this, cx| {
-                                    this.resume_session(&dir, &session_for_click, window, cx)
-                                });
-                            }
-                        });
-                        menu = menu.item(item);
-                    }
-                    menu
-                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_history(window, cx);
+                }))
                 .into_any_element()
         };
 
@@ -415,7 +481,11 @@ impl Render for AgentPanel {
                         ),
                 )
             })
-            .child(if let Some(dir) = active {
+            .child(if self.history_open
+                && let Some(history_view) = self.history_view.clone()
+            {
+                div().flex_1().min_h_0().child(history_view).into_any_element()
+            } else if let Some(dir) = active {
                 match self.sessions.get(&dir).cloned() {
                     Some(view) => {
                         let weak = weak.clone();

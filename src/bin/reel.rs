@@ -21,6 +21,17 @@ reel — peek at, render and make media for the video in this folder
   reel workflow import <file> [--into <id>]
   reel workflow run [<id>...] [--wait] generate; none listed: all that is ready, then on down
 
+  reel queue list                      list proposed candidates, work queue and existing projects
+  reel queue propose [--force] '<json>' propose candidate task(s) (- stdin, @file a file)
+  reel queue update <id> '<json>'      update fields of a candidate or queued task
+  reel queue enqueue <id>...           move candidate task(s) into the work queue
+  reel queue delete <id>               delete a task
+
+  reel task progress [--id <id>] [--step \"...\"] [--percent N]
+  reel task done [--id <id>] [--stage producing|uploading] [--platform P] [--message \"...\"]
+  reel task block [--id <id>] [--kind login|captcha|confirm|cost|error] --reason \"...\"
+  reel task fail [--id <id>] --reason \"...\"
+
 Run it inside a lumireel terminal.
 ";
 
@@ -144,6 +155,8 @@ fn run() -> Result<u8> {
             Ok(0)
         }
         "workflow" => workflow(&args[1..]),
+        "queue" => queue_cmd(&args[1..]),
+        "task" => task_cmd(&args[1..]),
         other => {
             eprintln!("reel: unknown command {other}\n");
             print!("{HELP}");
@@ -281,15 +294,182 @@ fn report_problems(response: &Value) -> u8 {
 }
 
 fn connection() -> Result<(String, String, String)> {
-    let url = env::var("LUMIREEL_URL").context("请在 lumireel 的终端里运行")?;
-    let token = env::var("LUMIREEL_TOKEN").context("请在 lumireel 的终端里运行")?;
+    let (url, token) = server_connection()?;
     let project = env::var("LUMIREEL_PROJECT").context("请在 lumireel 的终端里运行")?;
     let project = std::path::Path::new(&project)
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::to_string)
         .unwrap_or(project);
-    Ok((url.trim_end_matches('/').to_string(), token, project))
+    Ok((url, token, project))
+}
+
+fn server_connection() -> Result<(String, String)> {
+    let url = env::var("LUMIREEL_URL").context("请在 lumireel 的终端里运行")?;
+    let token = env::var("LUMIREEL_TOKEN").context("请在 lumireel 的终端里运行")?;
+    Ok((url.trim_end_matches('/').to_string(), token))
+}
+
+fn read_json_spec(spec: &str, label: &str) -> Result<Value> {
+    let text = match spec {
+        "-" => std::io::read_to_string(std::io::stdin())?,
+        file if file.starts_with('@') => std::fs::read_to_string(&file[1..])
+            .with_context(|| format!("reading {}", &file[1..]))?,
+        json => json.to_string(),
+    };
+    serde_json::from_str(&text).with_context(|| format!("{label}: invalid JSON"))
+}
+
+fn queue_cmd(args: &[String]) -> Result<u8> {
+    let (url, token) = server_connection()?;
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = args.get(1..).unwrap_or_default();
+    let body = match sub {
+        "list" => json!({ "op": "list" }),
+        "propose" => {
+            let (force, spec) = match rest.first().map(String::as_str) {
+                Some("--force" | "-f") => (true, rest.get(1)),
+                _ => (false, rest.first()),
+            };
+            let spec = spec.context(
+                "queue propose needs a JSON object/array, `-`, or `@file` (optional `--force`)",
+            )?;
+            let value = read_json_spec(spec, "queue propose")?;
+            let items = if value.is_array() {
+                value
+            } else {
+                Value::Array(vec![value])
+            };
+            json!({ "op": "propose", "tasks": items, "force": force })
+        }
+        "update" => {
+            let id = rest.first().context("queue update needs a task id")?;
+            let spec = rest
+                .get(1)
+                .context("queue update needs a JSON object, `-`, or `@file`")?;
+            let patch = read_json_spec(spec, "queue update")?;
+            json!({ "op": "update", "id": id, "patch": patch })
+        }
+        "enqueue" => {
+            if rest.is_empty() {
+                bail!("queue enqueue needs at least one task id");
+            }
+            json!({ "op": "enqueue", "ids": rest })
+        }
+        "delete" => {
+            let id = rest.first().context("queue delete needs a task id")?;
+            json!({ "op": "delete", "id": id })
+        }
+        other => bail!("unknown queue command {other}: see reel help"),
+    };
+    let answer = post(&url, &token, "/__ctl/queue", &body)?;
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    Ok(0)
+}
+
+fn task_cmd(args: &[String]) -> Result<u8> {
+    let (url, token) = server_connection()?;
+    let sub = args
+        .first()
+        .map(String::as_str)
+        .context("task needs a subcommand: progress, done, block, or fail")?;
+    let rest = args.get(1..).unwrap_or_default();
+    let mut id = env::var("LUMIREEL_TASK_ID").ok();
+    let mut step: Option<String> = None;
+    let mut percent: Option<u8> = None;
+    let mut reason: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut stage: Option<String> = None;
+    let mut platform: Option<String> = None;
+    let mut message: Option<String> = None;
+
+    let mut i = 0;
+    while i < rest.len() {
+        let flag = rest[i].as_str();
+        let next = || {
+            rest.get(i + 1)
+                .cloned()
+                .with_context(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--id" => {
+                id = Some(next()?);
+                i += 2;
+            }
+            "--step" => {
+                step = Some(next()?);
+                i += 2;
+            }
+            "--percent" => {
+                let raw = next()?;
+                percent = Some(
+                    raw.parse::<u8>()
+                        .context("--percent must be an integer 0..=100")?
+                        .min(100),
+                );
+                i += 2;
+            }
+            "--reason" => {
+                reason = Some(next()?);
+                i += 2;
+            }
+            "--kind" => {
+                kind = Some(next()?);
+                i += 2;
+            }
+            "--stage" => {
+                stage = Some(next()?);
+                i += 2;
+            }
+            "--platform" => {
+                platform = Some(next()?);
+                i += 2;
+            }
+            "--message" => {
+                message = Some(next()?);
+                i += 2;
+            }
+            other => bail!("unknown task {sub} option: {other}"),
+        }
+    }
+
+    let id = id.context("task id missing: pass --id <task-id> or run inside a task terminal")?;
+    let body = match sub {
+        "progress" => json!({
+            "op": "task_progress",
+            "id": id,
+            "step": step,
+            "percent": percent,
+        }),
+        "done" => json!({
+            "op": "task_done",
+            "id": id,
+            "stage": stage,
+            "platform": platform,
+            "message": message,
+        }),
+        "block" => {
+            let reason = reason.context("task block requires --reason \"...\"")?;
+            json!({
+                "op": "task_block",
+                "id": id,
+                "kind": kind.unwrap_or_else(|| "confirm".to_string()),
+                "reason": reason,
+            })
+        }
+        "fail" => {
+            let reason = reason.context("task fail requires --reason \"...\"")?;
+            json!({
+                "op": "task_fail",
+                "id": id,
+                "reason": reason,
+            })
+        }
+        other => bail!("unknown task command {other}: use progress, done, block, or fail"),
+    };
+    let answer = post(&url, &token, "/__ctl/queue", &body)?;
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    Ok(0)
 }
 
 fn post(base: &str, token: &str, path: &str, body: &Value) -> Result<Value> {

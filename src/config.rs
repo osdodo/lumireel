@@ -16,6 +16,9 @@ pub struct Config {
     /// OpenAI-compatible endpoints used to generate speech, images and video.
     #[serde(default)]
     pub services: Services,
+    /// Default creator platforms selected for draft upload in Task Studio.
+    #[serde(default)]
+    pub default_publish_platforms: Vec<crate::queue::PublishPlatform>,
 }
 
 /// One generation service: whose API it speaks, where it is, how to authenticate, which model.
@@ -125,6 +128,7 @@ impl Default for Config {
             locale: None,
             collapsed_groups: Vec::new(),
             services: Services::default(),
+            default_publish_platforms: Vec::new(),
         }
     }
 }

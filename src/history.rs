@@ -9,6 +9,7 @@
 //! their sessions live in.
 
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -26,8 +27,14 @@ const TAIL_BYTES: u64 = 128 * 1024;
 const TITLE_CHARS: usize = 80;
 /// How many characters a preview keeps.
 const PREVIEW_CHARS: usize = 80;
-/// How many sessions the menu lists.
-const LIMIT: usize = 20;
+/// How many sessions the history panel keeps per project.
+const LIMIT: usize = 100;
+/// Tail window read when constructing a fresh-session handoff summary.
+const HANDOFF_TAIL_BYTES: u64 = 128 * 1024;
+/// Character budget for recent turns included in a handoff prompt.
+const HANDOFF_CHARS: usize = 2_400;
+/// Max characters kept for a single turn inside a handoff prompt.
+const HANDOFF_TURN_CHARS: usize = 240;
 
 /// The agent a transcript belongs to; its spelling is the preset's command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +79,7 @@ impl SessionAgent {
     }
 }
 
-/// One past session, as the history menu lists it.
+/// One past session, as the history panel lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub agent: SessionAgent,
@@ -84,6 +91,10 @@ pub struct Session {
     pub cwd: PathBuf,
     pub title: String,
     pub preview: String,
+    /// Number of readable turns/messages observed in the transcript.
+    pub messages: u64,
+    /// Model name when present in the transcript metadata.
+    pub model: Option<String>,
     /// Last write: what the rows sort by.
     pub updated: SystemTime,
 }
@@ -173,6 +184,226 @@ pub fn resume_command(base: &str, session: &Session) -> String {
         ),
         SessionAgent::OpenCode => format!("{base} --session {}", quote(&session.id)),
         SessionAgent::Agy => format!("{base} --resume {}", quote(&session.id)),
+    }
+}
+
+/// Whether `session` matches a user search query (title, preview, agent, model, or id).
+pub fn matches_query(session: &Session, query: &str) -> bool {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    session.title.to_lowercase().contains(&needle)
+        || session.preview.to_lowercase().contains(&needle)
+        || session.agent.display().to_ascii_lowercase().contains(&needle)
+        || session.agent.id().contains(&needle)
+        || session
+            .model
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
+        || session.id.to_ascii_lowercase().contains(&needle)
+}
+
+/// Remove one session's stored history (ported from `syro`, plus Antigravity SQLite support).
+///
+/// For JSONL-backed agents (Claude, Pi, Codex), removes the transcript file.
+/// For OpenCode, deletes the session row with foreign keys enabled so messages cascade.
+/// For Antigravity (`agy`), marks `killed = 1` in `conversation_summaries`.
+pub fn delete(session: &Session) -> bool {
+    match session.agent {
+        SessionAgent::Claude | SessionAgent::Pi | SessionAgent::Codex => {
+            fs::remove_file(&session.path).is_ok()
+        }
+        SessionAgent::OpenCode => {
+            let Ok(connection) = rusqlite::Connection::open(&session.path) else {
+                return false;
+            };
+            let _ = connection.busy_timeout(std::time::Duration::from_secs(2));
+            let _ = connection.execute_batch("PRAGMA foreign_keys = ON;");
+            connection
+                .execute(
+                    "delete from session_v2 where id = ?1",
+                    [session.id.as_str()],
+                )
+                .map(|removed| removed > 0)
+                .unwrap_or(false)
+        }
+        SessionAgent::Agy => {
+            let Ok(connection) = rusqlite::Connection::open(&session.path) else {
+                return false;
+            };
+            let _ = connection.busy_timeout(std::time::Duration::from_secs(2));
+            connection
+                .execute(
+                    "update conversation_summaries set killed = 1 where conversation_id = ?1",
+                    [session.id.as_str()],
+                )
+                .map(|updated| updated > 0)
+                .unwrap_or(false)
+        }
+    }
+}
+
+/// Build a compact handoff prompt from a past session so a fresh context window can pick up
+/// where the previous conversation left off without making an extra LLM call (ported from `syro`).
+pub fn handoff(session: &Session) -> Option<String> {
+    let turns = recent_turns(session, HANDOFF_CHARS);
+    let has_title = !session.title.trim().is_empty()
+        && session.title != t!("history.untitled").to_string();
+    if !has_title && turns.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "Continuing a previous session in a fresh context window. Below is what carried over.\n\n",
+    );
+    if has_title {
+        out.push_str("Original request: ");
+        out.push_str(&session.title);
+        out.push_str("\n\n");
+    }
+    if !turns.is_empty() {
+        out.push_str("Recent turns (oldest first):\n");
+        for (role, text) in turns {
+            out.push_str(&role);
+            out.push_str(": ");
+            out.push_str(&text);
+            out.push('\n');
+        }
+    } else if !session.preview.trim().is_empty() {
+        out.push_str("Last reply: ");
+        out.push_str(&session.preview);
+        out.push('\n');
+    }
+    out.push_str("\nPick up where this left off.");
+    Some(out)
+}
+
+fn recent_turns(session: &Session, budget: usize) -> Vec<(String, String)> {
+    match session.agent {
+        SessionAgent::OpenCode => opencode_recent_turns(&session.path, &session.id, budget),
+        SessionAgent::Agy => Vec::new(),
+        SessionAgent::Claude | SessionAgent::Pi | SessionAgent::Codex => {
+            let Ok(mut file) = File::open(&session.path) else {
+                return Vec::new();
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                return Vec::new();
+            };
+            let start = len.saturating_sub(HANDOFF_TAIL_BYTES);
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                return Vec::new();
+            }
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            if start > 0 {
+                let _ = reader.read_line(&mut line);
+            }
+            let mut turns: VecDeque<(String, String)> = VecDeque::new();
+            let mut total = 0usize;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let Some((role, text)) = turn_of(session.agent, &line) else {
+                    continue;
+                };
+                let cut = one_line(&text, HANDOFF_TURN_CHARS);
+                total += cut.chars().count() + role.chars().count() + 2;
+                turns.push_back((role, cut));
+                while total > budget && turns.len() > 1 {
+                    let (r, t) = turns.pop_front().unwrap();
+                    total = total.saturating_sub(t.chars().count() + r.chars().count() + 2);
+                }
+            }
+            turns.into_iter().collect()
+        }
+    }
+}
+
+fn opencode_recent_turns(db: &Path, id: &str, budget: usize) -> Vec<(String, String)> {
+    let Some(connection) = open_sqlite(db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = connection.prepare(
+        "select type, data from session_message \
+         where session_id = ?1 and type in ('user', 'assistant') \
+         order by time_created desc limit 16",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    let mut collected = Vec::new();
+    let mut total = 0usize;
+    for (role, data) in rows.flatten() {
+        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        let text = if role == "user" {
+            value
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| value.get("content").and_then(texts))
+        } else {
+            value.get("content").and_then(texts)
+        };
+        let Some(text) = text else { continue };
+        let cut = one_line(&text, HANDOFF_TURN_CHARS);
+        let cost = cut.chars().count() + role.chars().count() + 2;
+        if total + cost > budget && !collected.is_empty() {
+            break;
+        }
+        total += cost;
+        collected.push((role, cut));
+    }
+    collected.reverse();
+    collected
+}
+
+fn turn_of(agent: SessionAgent, line: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    match agent {
+        SessionAgent::Claude => {
+            let kind = value.get("type")?.as_str()?;
+            if !matches!(kind, "user" | "assistant") {
+                return None;
+            }
+            let text = value.get("message")?.get("content").and_then(texts)?;
+            Some((kind.to_string(), text))
+        }
+        SessionAgent::Pi => {
+            if value.get("type")?.as_str()? != "message" {
+                return None;
+            }
+            let message = value.get("message")?;
+            let role = message.get("role")?.as_str()?;
+            if !matches!(role, "user" | "assistant") {
+                return None;
+            }
+            let text = message.get("content").and_then(texts)?;
+            Some((role.to_string(), text))
+        }
+        SessionAgent::Codex => {
+            if value.get("type")?.as_str()? != "response_item" {
+                return None;
+            }
+            let payload = value.get("payload")?;
+            if payload.get("type")?.as_str()? != "message" {
+                return None;
+            }
+            let role = payload.get("role")?.as_str()?;
+            if !matches!(role, "user" | "assistant") {
+                return None;
+            }
+            let text = payload.get("content").and_then(texts)?;
+            Some((role.to_string(), text))
+        }
+        SessionAgent::OpenCode | SessionAgent::Agy => None,
     }
 }
 
@@ -355,6 +586,8 @@ fn session(
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| t!("history.untitled").to_string()),
         preview: fold.preview.unwrap_or_default(),
+        messages: fold.messages,
+        model: fold.model,
         updated: metadata.modified().unwrap_or(UNIX_EPOCH),
     }
 }
@@ -398,6 +631,8 @@ fn opencode(roots: &Roots, project: &Path) -> Vec<Session> {
                 cwd,
                 title,
                 preview: last_assistant_text(&connection, &id).unwrap_or_default(),
+                messages: opencode_message_count(&connection, &id),
+                model: None,
                 updated: from_millis(updated),
             }
         })
@@ -411,7 +646,8 @@ fn agy(roots: &Roots, project: &Path) -> Vec<Session> {
     };
     let Ok(mut statement) = connection.prepare(
         "select conversation_id, title, preview, workspace_uris, \
-                cast(unixepoch(last_modified_time, 'subsec') * 1000 as integer) \
+                cast(unixepoch(last_modified_time, 'subsec') * 1000 as integer), \
+                step_count \
          from conversation_summaries \
          where parent_conversation_id = '' \
            and nesting_depth = 0 \
@@ -428,13 +664,14 @@ fn agy(roots: &Roots, project: &Path) -> Vec<Session> {
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, Option<i64>>(4)?,
+            row.get::<_, Option<i64>>(5)?,
         ))
     }) else {
         return Vec::new();
     };
 
     let mut sessions = Vec::new();
-    for (id, title, preview, workspace_uris, updated) in rows.flatten() {
+    for (id, title, preview, workspace_uris, updated, steps) in rows.flatten() {
         let Ok(uris) = serde_json::from_str::<Vec<String>>(&workspace_uris) else {
             continue;
         };
@@ -464,6 +701,8 @@ fn agy(roots: &Roots, project: &Path) -> Vec<Session> {
             cwd,
             title,
             preview,
+            messages: steps.unwrap_or(0).max(0) as u64,
+            model: None,
             updated: from_millis(updated.unwrap_or(0)),
         });
         if sessions.len() >= LIMIT {
@@ -572,6 +811,20 @@ fn last_assistant_text(connection: &rusqlite::Connection, id: &str) -> Option<St
     texts(value.get("content")?).map(|text| one_line(&text, PREVIEW_CHARS))
 }
 
+/// Count user + assistant messages in an OpenCode session.
+fn opencode_message_count(connection: &rusqlite::Connection, id: &str) -> u64 {
+    connection
+        .query_row(
+            "select count(*) from session_message \
+             where session_id = ?1 and type in ('user', 'assistant')",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .unwrap_or(0)
+        .max(0) as u64
+}
+
 /// Everything one transcript's pass accumulates.
 #[derive(Default)]
 struct Fold {
@@ -579,6 +832,8 @@ struct Fold {
     cwd: Option<PathBuf>,
     title: Option<String>,
     preview: Option<String>,
+    messages: u64,
+    model: Option<String>,
 }
 
 /// Fold one transcript: the head names it and holds the first user turn; the tail holds the
@@ -688,6 +943,14 @@ fn consume(
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if let Some(m) = value
+                .get("message")
+                .and_then(|msg| msg.get("model"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                fold.model = Some(m.to_string());
+            }
             let text = value
                 .get("message")
                 .and_then(|message| message.get("content"))
@@ -707,8 +970,22 @@ fn consume(
                     fold.cwd = value.get("cwd").and_then(Value::as_str).map(PathBuf::from);
                 }
             }
+            if kind == "model_change"
+                && let Some(m) = value.get("modelId").and_then(Value::as_str)
+                && !m.is_empty()
+            {
+                fold.model = Some(m.to_string());
+            }
             if kind != "message" {
                 return;
+            }
+            if let Some(m) = value
+                .get("message")
+                .and_then(|msg| msg.get("model"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                fold.model = Some(m.to_string());
             }
             let role = value
                 .get("message")
@@ -726,6 +1003,15 @@ fn consume(
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if kind == "turn_context"
+                && let Some(m) = value
+                    .get("payload")
+                    .and_then(|p| p.get("model"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                fold.model = Some(m.to_string());
+            }
             if kind != "response_item" {
                 return;
             }
@@ -751,11 +1037,15 @@ fn consume(
     };
     match kind {
         "user" => {
+            fold.messages += 1;
             if head && first_user.is_empty() {
                 *first_user = text;
             }
         }
-        "assistant" => *last_assistant = text,
+        "assistant" => {
+            fold.messages += 1;
+            *last_assistant = text;
+        }
         _ => {}
     }
 }
@@ -1177,12 +1467,48 @@ mod tests {
             cwd: PathBuf::from("/Users/ada/my code"),
             title: "title".into(),
             preview: String::new(),
+            messages: 2,
+            model: None,
             updated: UNIX_EPOCH,
         };
         assert_eq!(
             resume_command("pi", &session),
             "pi --session '/Users/ada/my code/session.jsonl'"
         );
+    }
+
+    #[test]
+    fn handoff_and_delete_work_for_transcripts() {
+        let home = home("handoff-delete");
+        let project = Path::new("/Users/ada/code/film");
+        let path = home
+            .join(".claude/projects/-Users-ada-code-film")
+            .join("s1.jsonl");
+        write(
+            &path,
+            &[
+                claude_line("user", "/Users/ada/code/film", "Make an opening title"),
+                claude_line("assistant", "/Users/ada/code/film", "Added shots/title.js"),
+            ],
+        );
+
+        let sessions = list_in(&Roots::from_home(&home), project);
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.messages, 2);
+        assert!(matches_query(s, "opening"));
+        assert!(matches_query(s, "claude"));
+        assert!(!matches_query(s, "unrelated"));
+
+        let summary = handoff(s).expect("handoff summary");
+        assert!(summary.contains("Make an opening title"));
+        assert!(summary.contains("Added shots/title.js"));
+
+        assert!(delete(s));
+        assert!(!path.exists());
+        assert!(list_in(&Roots::from_home(&home), project).is_empty());
+
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

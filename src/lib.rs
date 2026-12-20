@@ -13,11 +13,15 @@ pub mod library;
 pub mod mix;
 #[cfg(target_os = "macos")]
 pub mod native_audio;
+pub mod notify;
 pub mod platform;
 pub mod preview;
 pub mod prompt;
+pub mod queue;
 pub mod server;
+pub mod session_history;
 pub mod settings;
+pub mod skills;
 pub mod terminal;
 pub mod ui;
 pub mod watch;

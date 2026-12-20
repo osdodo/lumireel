@@ -40,6 +40,12 @@ pub struct WorkflowRequest {
     pub reply: flume::Sender<Result<serde_json::Value>>,
 }
 
+/// A `reel queue` or `reel task` request, handled by the Task Studio panel on the UI thread.
+pub struct QueueRequest {
+    pub op: serde_json::Value,
+    pub reply: flume::Sender<Result<serde_json::Value>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CaptureJob {
     pub id: u64,
@@ -254,6 +260,7 @@ pub fn start(
     ServerHandle,
     flume::Receiver<CaptureJob>,
     flume::Receiver<WorkflowRequest>,
+    flume::Receiver<QueueRequest>,
 )> {
     let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!("starting local server: {e}"))?;
     let port = server
@@ -264,6 +271,7 @@ pub fn start(
     let control = Arc::new(Mutex::new(Control::default()));
     let (job_tx, job_rx) = flume::unbounded();
     let (workflow_tx, workflow_rx) = flume::unbounded();
+    let (queue_tx, queue_rx) = flume::unbounded();
 
     let handle = ServerHandle {
         port,
@@ -280,8 +288,9 @@ pub fn start(
             let token = token.clone();
             let job_tx = job_tx.clone();
             let workflow_tx = workflow_tx.clone();
+            let queue_tx = queue_tx.clone();
             thread::spawn(move || {
-                let channels = (&job_tx, &workflow_tx);
+                let channels = (&job_tx, &workflow_tx, &queue_tx);
                 if let Err(error) = handle_request(request, &root, &control, &token, port, channels)
                 {
                     log::error!("request failed: {error:#}");
@@ -290,7 +299,7 @@ pub fn start(
         }
     });
 
-    Ok((handle, job_rx, workflow_rx))
+    Ok((handle, job_rx, workflow_rx, queue_rx))
 }
 
 fn handle_request(
@@ -299,7 +308,11 @@ fn handle_request(
     control: &Arc<Mutex<Control>>,
     token: &str,
     port: u16,
-    (job_tx, workflow_tx): (&flume::Sender<CaptureJob>, &flume::Sender<WorkflowRequest>),
+    (job_tx, workflow_tx, queue_tx): (
+        &flume::Sender<CaptureJob>,
+        &flume::Sender<WorkflowRequest>,
+        &flume::Sender<QueueRequest>,
+    ),
 ) -> Result<()> {
     if !valid_host(&request, port) {
         return respond_json(
@@ -353,6 +366,12 @@ fn handle_request(
                 return respond_json(request, 401, &serde_json::json!({"error": "unauthorized"}));
             }
             workflow(request, root, workflow_tx)
+        }
+        (Method::Post, "/__ctl/queue") => {
+            if !authorized(&request, token) {
+                return respond_json(request, 401, &serde_json::json!({"error": "unauthorized"}));
+            }
+            queue(request, queue_tx)
         }
         (Method::Get, "/__ctl/job") => {
             if !authorized(&request, token) {
@@ -729,6 +748,31 @@ fn workflow(
             answer
                 .recv_timeout(Duration::from_secs(120))
                 .map_err(|_| anyhow!("the canvas did not answer"))?
+        });
+    match result {
+        Ok(value) => respond_json(request, 200, &value),
+        Err(error) => respond_json(
+            request,
+            400,
+            &serde_json::json!({ "error": format!("{error:#}") }),
+        ),
+    }
+}
+
+/// `reel queue` / `reel task`: hand the request to the Task Studio panel and wait for its answer.
+fn queue(mut request: Request, queue_tx: &flume::Sender<QueueRequest>) -> Result<()> {
+    let mut body = String::new();
+    request.as_reader().read_to_string(&mut body)?;
+    let result = serde_json::from_str::<serde_json::Value>(&body)
+        .map_err(|e| anyhow!("invalid queue request: {e}"))
+        .and_then(|op| {
+            let (reply, answer) = flume::bounded(1);
+            queue_tx
+                .send(QueueRequest { op, reply })
+                .map_err(|_| anyhow!("lumireel is quitting"))?;
+            answer
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(|_| anyhow!("the task queue did not answer"))?
         });
     match result {
         Ok(value) => respond_json(request, 200, &value),
@@ -1936,7 +1980,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lumireel-range-{}", std::process::id()));
         fs::create_dir_all(root.join("film")).unwrap();
         fs::write(root.join("film/clip.mp4"), b"0123456789").unwrap();
-        let (handle, _jobs, _workflow) = start(root.clone(), "tok".into()).unwrap();
+        let (handle, _jobs, _workflow, _queue) = start(root.clone(), "tok".into()).unwrap();
         let url = format!("{}/p/film/clip.mp4", handle.base_url);
         let get = |range: Option<&str>| {
             let mut request = ureq::get(&url);
@@ -1960,7 +2004,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("lumireel-workflow-ctl-{}", std::process::id()));
         fs::create_dir_all(root.join("film")).unwrap();
-        let (handle, _jobs, workflow) = start(root.clone(), "tok".into()).unwrap();
+        let (handle, _jobs, workflow, _queue) = start(root.clone(), "tok".into()).unwrap();
         thread::spawn(move || {
             while let Ok(request) = workflow.recv() {
                 let answer = match request.op["op"].as_str() {
@@ -1993,6 +2037,46 @@ mod tests {
             (400, Some("no such thing"))
         );
         assert_eq!(call("wrong", "show").0, 401);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queue_requests_reach_the_app_and_its_answer_comes_back() {
+        let root = std::env::temp_dir().join(format!("lumireel-queue-ctl-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (handle, _jobs, _workflow, queue) = start(root.clone(), "tok".into()).unwrap();
+        thread::spawn(move || {
+            while let Ok(request) = queue.recv() {
+                let answer = match request.op["op"].as_str() {
+                    Some("list") => Ok(serde_json::json!({ "tasks": [] })),
+                    _ => Err(anyhow!("unknown queue op")),
+                };
+                let _ = request.reply.send(answer);
+            }
+        });
+        let call = |token: &str, op: &str| {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+            let mut response = agent
+                .post(format!("{}/__ctl/queue", handle.base_url))
+                .header("Authorization", format!("Bearer {token}"))
+                .send_json(serde_json::json!({ "op": op }))
+                .unwrap();
+            let status = response.status().as_u16();
+            let body: serde_json::Value = response.body_mut().read_json().unwrap();
+            (status, body)
+        };
+        let (status, body) = call("tok", "list");
+        assert_eq!(status, 200);
+        assert_eq!(body["tasks"].as_array().unwrap().len(), 0);
+        let (status, body) = call("tok", "bogus");
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (400, Some("unknown queue op"))
+        );
+        assert_eq!(call("wrong", "list").0, 401);
         fs::remove_dir_all(root).unwrap();
     }
 

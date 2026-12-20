@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::grid::Grid;
@@ -21,6 +21,7 @@ use gpui_kit::*;
 use super::session::{
     EventProxy, MouseButton as Report, MouseModifiers, MouseReport, TermEvent, TermSession,
 };
+use super::status::{self, AgentStatus};
 
 /// How often the view looks for terminal output.
 const REPAINT_INTERVAL: Duration = Duration::from_millis(16);
@@ -42,6 +43,11 @@ pub enum TerminalEvent {
     Exited(ExitStatus),
     /// Enter was pressed after the child exited.
     RestartRequested,
+    /// The hosted agent's inferred status or stall state changed (ported from `syro`).
+    StatusChanged {
+        status: Option<AgentStatus>,
+        stalled: bool,
+    },
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -61,6 +67,11 @@ pub struct TerminalView {
     layout: Rc<SharedCell<GridLayout>>,
     /// A press is being dragged into a selection.
     dragging: bool,
+    /// Optional agent command string used to classify terminal titles into `AgentStatus`.
+    agent_command: Option<String>,
+    last_output: Instant,
+    agent_status: Option<AgentStatus>,
+    stalled: bool,
     _repaint: Task<()>,
 }
 
@@ -161,6 +172,22 @@ fn report_modifiers(modifiers: &Modifiers) -> MouseModifiers {
 
 impl TerminalView {
     pub fn new(cx: &mut Context<Self>, session: TermSession) -> Self {
+        Self::new_inner(cx, session, None)
+    }
+
+    pub fn new_for_agent(
+        cx: &mut Context<Self>,
+        session: TermSession,
+        command: impl Into<String>,
+    ) -> Self {
+        Self::new_inner(cx, session, Some(command.into()))
+    }
+
+    fn new_inner(
+        cx: &mut Context<Self>,
+        session: TermSession,
+        agent_command: Option<String>,
+    ) -> Self {
         let session = Rc::new(session);
         let metrics = CellMetrics::measure(cx.text_system(), &Theme::global(cx));
         let repaint = cx.spawn(async move |this, cx| {
@@ -186,6 +213,10 @@ impl TerminalView {
                 origin: Point::default(),
             })),
             dragging: false,
+            agent_command,
+            last_output: Instant::now(),
+            agent_status: None,
+            stalled: false,
             _repaint: repaint,
         }
     }
@@ -198,6 +229,14 @@ impl TerminalView {
         self.exit
     }
 
+    pub fn agent_status(&self) -> Option<AgentStatus> {
+        self.agent_status
+    }
+
+    pub fn is_stalled(&self) -> bool {
+        self.stalled
+    }
+
     /// Put `text` at the prompt as a paste: bracketed when the child asked, so it is not submitted.
     pub fn insert_text(&self, text: &str) {
         let bracketed = self
@@ -205,6 +244,14 @@ impl TerminalView {
             .with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
         if let Err(error) = self.session.write(&paste_bytes(text, bracketed)) {
             log::warn!("terminal paste failed: {error}");
+        }
+    }
+
+    /// Paste `text` and press Enter to submit it to the interactive agent.
+    pub fn submit_text(&self, text: &str) {
+        self.insert_text(text);
+        if let Err(error) = self.session.write(b"\r") {
+            log::warn!("terminal submit failed: {error}");
         }
     }
 
@@ -247,9 +294,13 @@ impl TerminalView {
         let mut changed = false;
         for event in self.session.drain_events() {
             match event {
-                TermEvent::Wakeup => changed = true,
+                TermEvent::Wakeup => {
+                    self.last_output = Instant::now();
+                    changed = true;
+                }
                 TermEvent::Exit(status) => {
                     self.exit = Some(status);
+                    self.set_agent_status(None, cx);
                     cx.emit(TerminalEvent::Exited(status));
                     changed = true;
                 }
@@ -260,12 +311,42 @@ impl TerminalView {
                 TermEvent::ClipboardStore(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
-                TermEvent::Title(_) | TermEvent::ResetTitle | TermEvent::Bell => {}
+                TermEvent::Title(title) => {
+                    if let Some(cmd) = self.agent_command.as_deref() {
+                        let status = status::classify(cmd, &title);
+                        self.set_agent_status(status, cx);
+                    }
+                }
+                TermEvent::ResetTitle => {
+                    self.set_agent_status(None, cx);
+                }
+                TermEvent::Bell => {}
             }
+        }
+        let stalled = status::stalled(self.agent_status, self.last_output.elapsed());
+        if stalled != self.stalled {
+            self.stalled = stalled;
+            cx.emit(TerminalEvent::StatusChanged {
+                status: self.agent_status,
+                stalled,
+            });
+            changed = true;
         }
         if changed {
             cx.notify();
         }
+    }
+
+    fn set_agent_status(&mut self, status: Option<AgentStatus>, cx: &mut Context<Self>) {
+        if self.agent_status == status {
+            return;
+        }
+        self.agent_status = status;
+        self.stalled = status::stalled(status, self.last_output.elapsed());
+        cx.emit(TerminalEvent::StatusChanged {
+            status,
+            stalled: self.stalled,
+        });
     }
 
     /// Whether the child owns the mouse: it asked for reports, and alt is not held to take them back.
