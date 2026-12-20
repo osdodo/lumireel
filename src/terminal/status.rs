@@ -311,6 +311,9 @@ fn classify_opencode(title: &str) -> Option<AgentStatus> {
 }
 
 fn classify_antigravity(title: &str) -> Option<AgentStatus> {
+    if has_spinner(title) {
+        return Some(AgentStatus::Working);
+    }
     if !names_agent(title, "antigravity") && !names_agent(title, "agy") {
         return None;
     }
@@ -352,6 +355,7 @@ mod tests {
             ("opencode", "OC | Screenshot UI issue", Some(Working)),
             ("opencode", "OpenCode - action required", Some(Permission)),
             ("agy", "Antigravity CLI: thinking", Some(Working)),
+            ("agy", "⠋ Antigravity CLI", Some(Working)),
             ("agy", "Antigravity waiting", Some(Permission)),
             ("agy", "agy.exe", Some(Idle)),
             ("$SHELL", "zsh", None),

@@ -199,6 +199,10 @@ pub struct VideoTask {
     pub title: String,
     #[serde(default = "default_skill")]
     pub skill: String,
+    /// Optional per-task coding agent override (e.g. `claude`, `agy`, `codex`, `pi`, `opencode`).
+    /// `None` follows Task Studio's currently selected default agent.
+    #[serde(default)]
+    pub agent: Option<String>,
     #[serde(default)]
     pub genre: String,
     #[serde(default)]
@@ -287,6 +291,8 @@ pub struct TaskProposal {
     pub title: String,
     #[serde(default)]
     pub skill: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
     #[serde(default)]
     pub genre: Option<String>,
     #[serde(default)]
@@ -514,6 +520,7 @@ impl QueueState {
             id: new_id,
             title: source.title,
             skill: source.skill,
+            agent: source.agent,
             genre: source.genre,
             duration_hint: source.duration_hint,
             aspect: source.aspect,
@@ -571,6 +578,10 @@ impl QueueState {
                 .skill
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(default_skill),
+            agent: proposal
+                .agent
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             genre: proposal.genre.unwrap_or_default(),
             duration_hint: proposal.duration_hint.unwrap_or_default(),
             aspect: proposal
@@ -741,6 +752,16 @@ impl QueueState {
             && !v.trim().is_empty()
         {
             task.skill = v.trim().to_string();
+        }
+        if let Some(v) = patch.get("agent") {
+            match v {
+                Value::Null => task.agent = None,
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    task.agent = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                _ => {}
+            }
         }
         if let Some(v) = patch.get("genre").and_then(Value::as_str) {
             task.genre = v.trim().to_string();
@@ -1072,5 +1093,28 @@ mod tests {
         assert_eq!(loaded.effective_max_concurrency(), 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_agent_override_patches_clones_and_resets_to_default() {
+        let mut state = QueueState::default();
+        let task = state.add_proposal(TaskProposal {
+            title: "测试 Agent 选择".into(),
+            agent: Some("claude".into()),
+            ..Default::default()
+        });
+        assert_eq!(task.agent.as_deref(), Some("claude"));
+
+        // Clone preserves the explicit agent override
+        let cloned = state.clone_for_remake(&task.id).unwrap();
+        assert_eq!(cloned.agent.as_deref(), Some("claude"));
+
+        // Patch updates the agent override
+        assert!(state.apply_patch(&task.id, &serde_json::json!({ "agent": "agy" })));
+        assert_eq!(state.get(&task.id).unwrap().agent.as_deref(), Some("agy"));
+
+        // Patch with null resets to None (follow Task Studio default)
+        assert!(state.apply_patch(&task.id, &serde_json::json!({ "agent": null })));
+        assert_eq!(state.get(&task.id).unwrap().agent, None);
     }
 }

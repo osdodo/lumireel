@@ -247,12 +247,23 @@ impl TerminalView {
         }
     }
 
-    /// Paste `text` and press Enter to submit it to the interactive agent.
-    pub fn submit_text(&self, text: &str) {
+    /// Paste `text` and press Enter shortly after so bracketed-paste TUIs finish ingesting
+    /// the pasted payload before handling the carriage return.
+    pub fn submit_text(&self, text: &str, cx: &mut Context<Self>) {
         self.insert_text(text);
-        if let Err(error) = self.session.write(b"\r") {
-            log::warn!("terminal submit failed: {error}");
-        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |view, _| {
+                if view.exit_status().is_none()
+                    && let Err(error) = view.session.write(b"\r")
+                {
+                    log::warn!("terminal submit failed: {error}");
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn selection_text(&self) -> Option<String> {

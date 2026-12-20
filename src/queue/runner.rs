@@ -38,6 +38,14 @@ pub fn scaffold_project(library_dir: &Path, task: &VideoTask) -> Result<Project>
     if let Some(group) = task.group.as_deref() {
         let _ = library::set_group(&project.path, Some(group));
     }
+    if let Some(agent) = task
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = library::save_agent(&project.path, agent);
+    }
     write_production_brief(&project.path, task)?;
     Ok(project)
 }
@@ -626,15 +634,24 @@ pub fn build_term_spec(
 }
 
 /// Construct the launch command for a worker agent with a short initial instruction.
-/// Returns `(shell_command, needs_pty_submit)` — for agents that accept a positional prompt
-/// (`claude`, `pi`, `codex`) it is passed on the command line; for others (`opencode`, `agy`)
-/// the runner submits it into the PTY once the TUI starts.
+/// Returns `(shell_command, needs_pty_submit)` — for agents that accept an initial prompt on the
+/// command line (`claude`, `pi`, `codex` positionally; `agy` via `--prompt-interactive`;
+/// `opencode` via `--prompt`) it is passed directly so slow TUI startups never miss a timed PTY
+/// paste. Custom / unknown commands fall back to submitting into the PTY once the TUI starts.
 pub fn worker_launch_command(base_command: &str, instruction: &str) -> (String, bool) {
     let trimmed = base_command.trim();
     match agent_id_from_command(trimmed) {
         Some("claude" | "pi" | "codex") => {
             let quoted = platform::quote_shell_word(instruction);
             (format!("{trimmed} {quoted}"), false)
+        }
+        Some("antigravity") => {
+            let quoted = platform::quote_shell_word(instruction);
+            (format!("{trimmed} --prompt-interactive {quoted}"), false)
+        }
+        Some("opencode") => {
+            let quoted = platform::quote_shell_word(instruction);
+            (format!("{trimmed} --prompt {quoted}"), false)
         }
         _ => (trimmed.to_string(), true),
     }
@@ -655,14 +672,29 @@ mod tests {
     }
 
     #[test]
-    fn worker_launch_command_uses_positional_prompt_for_claude_pi_codex() {
+    fn worker_launch_command_passes_initial_prompt_on_cli_for_known_agents() {
         let (cmd, submit) = worker_launch_command("claude", "请阅读 .reel/task.md");
         assert!(!submit);
         assert!(cmd.starts_with("claude "));
         assert!(cmd.contains(".reel/task.md"));
 
         let (cmd, submit) = worker_launch_command("agy", "请阅读 .reel/task.md");
+        assert!(!submit);
+        assert!(cmd.starts_with("agy --prompt-interactive "));
+        assert!(cmd.contains(".reel/task.md"));
+
+        let (cmd, submit) = worker_launch_command("agy --model pro", "请阅读 .reel/task.md");
+        assert!(!submit);
+        assert!(cmd.starts_with("agy --model pro --prompt-interactive "));
+        assert!(cmd.contains(".reel/task.md"));
+
+        let (cmd, submit) = worker_launch_command("opencode", "请阅读 .reel/task.md");
+        assert!(!submit);
+        assert!(cmd.starts_with("opencode --prompt "));
+        assert!(cmd.contains(".reel/task.md"));
+
+        let (cmd, submit) = worker_launch_command("$SHELL", "请阅读 .reel/task.md");
         assert!(submit);
-        assert_eq!(cmd, "agy");
+        assert_eq!(cmd, "$SHELL");
     }
 }

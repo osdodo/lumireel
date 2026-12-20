@@ -445,9 +445,9 @@ impl QueuePanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(2500))
                     .await;
-                let _ = view.update(cx, |view, _| {
+                let _ = view.update(cx, |view, cx| {
                     if view.exit_status().is_none() {
-                        view.submit_text(&text);
+                        view.submit_text(&text, cx);
                     }
                 });
             }));
@@ -497,10 +497,6 @@ impl QueuePanel {
     ) {
         self.viewing_worker = None;
         self.planner_history_open = false;
-        let fresh = self.planner_terminal.is_none();
-        if fresh {
-            self.start_planner(window, cx);
-        }
         let prompt = if source_path.is_dir() {
             format!(
                 "请帮我安装这个技能源码目录：{}\n请先查看其中的 README.md 和 skills/ 目录，按说明把所有技能安装并链接到本机对应的 Agent 技能目录（如 ~/.agents/skills、~/.claude/skills 等），完成后告诉我安装结果。",
@@ -512,21 +508,29 @@ impl QueuePanel {
                 source_path.display()
             )
         };
-        if let Some(view) = self.planner_terminal.clone() {
-            if fresh {
+        let fresh = self.planner_terminal.is_none();
+        if fresh {
+            let (launch_cmd, needs_pty_submit) =
+                worker_launch_command(&self.agent_command, &prompt);
+            self.start_planner_with(&launch_cmd, window, cx);
+            if needs_pty_submit
+                && let Some(view) = self.planner_terminal.clone()
+            {
+                let text = prompt.clone();
                 self._planner_handoff_submit = Some(cx.spawn(async move |_, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(2500))
                         .await;
-                    let _ = view.update(cx, |v, _| {
+                    let _ = view.update(cx, |v, cx| {
                         if v.exit_status().is_none() {
-                            v.submit_text(&prompt);
+                            v.submit_text(&text, cx);
                         }
                     });
                 }));
-            } else {
-                view.read(cx).submit_text(&prompt);
             }
+            self.focus_terminal(window, cx);
+        } else if let Some(view) = self.planner_terminal.clone() {
+            view.update(cx, |v, cx| v.submit_text(&prompt, cx));
             self.focus_terminal(window, cx);
         }
         cx.notify();
@@ -1160,8 +1164,15 @@ impl QueuePanel {
         cx: &mut Context<Self>,
     ) {
         self.drop_worker(task_id);
-        let (launch_cmd, needs_pty_submit) =
-            worker_launch_command(&self.agent_command, instruction);
+        let agent_cmd = self
+            .state
+            .get(task_id)
+            .and_then(|t| t.agent.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.agent_command.as_str())
+            .to_string();
+        let (launch_cmd, needs_pty_submit) = worker_launch_command(&agent_cmd, instruction);
         let spec = build_term_spec(&self.server, project_dir, &launch_cmd, Some(task_id));
         let session = match TermSession::spawn(spec) {
             Ok(session) => session,
@@ -1170,7 +1181,6 @@ impl QueuePanel {
                 return;
             }
         };
-        let agent_cmd = self.agent_command.clone();
         let view = cx.new(|cx| TerminalView::new_for_agent(cx, session, agent_cmd));
 
         let id_for_sub = task_id.to_string();
@@ -1190,9 +1200,9 @@ impl QueuePanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(2500))
                     .await;
-                let _ = view_for_submit.update(cx, |view, _| {
+                let _ = view_for_submit.update(cx, |view, cx| {
                     if view.exit_status().is_none() {
-                        view.submit_text(&text);
+                        view.submit_text(&text, cx);
                     }
                 });
             }))
@@ -1801,6 +1811,24 @@ impl QueuePanel {
                 .map(|t| t.skill.clone())
                 .unwrap_or_else(|| "lumireel-video".to_string()),
         ));
+        let default_agent_cmd = self.agent_command.clone();
+        let initial_agent = editing
+            .as_ref()
+            .and_then(|t| t.agent.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut agent_choices: Vec<Option<String>> = vec![None];
+        for preset in PRESETS {
+            if *preset != "$SHELL" {
+                agent_choices.push(Some((*preset).to_string()));
+            }
+        }
+        if let Some(custom) = &initial_agent
+            && !agent_choices.iter().any(|c| c.as_deref() == Some(custom.as_str()))
+        {
+            agent_choices.push(Some(custom.clone()));
+        }
+        let agent_cell = Rc::new(std::cell::RefCell::new(initial_agent));
         let aspect_cell = Rc::new(std::cell::RefCell::new(
             editing
                 .as_ref()
@@ -1841,6 +1869,9 @@ impl QueuePanel {
             let duration_input = duration_input.clone();
             let prompt_input = prompt_input.clone();
             let skill_cell = skill_cell.clone();
+            let agent_cell = agent_cell.clone();
+            let agent_choices = agent_choices.clone();
+            let default_agent_cmd = default_agent_cmd.clone();
             let aspect_cell = aspect_cell.clone();
             let auto_export = auto_export.clone();
             let auto_cover = auto_cover.clone();
@@ -1861,6 +1892,7 @@ impl QueuePanel {
             let dup_allowed = allow_dup.get();
 
             let current_skill = skill_cell.borrow().clone();
+            let current_agent = agent_cell.borrow().clone();
             let current_aspect = aspect_cell.borrow().clone();
             let exp_on = auto_export.get();
             let cov_on = auto_cover.get();
@@ -1938,6 +1970,53 @@ impl QueuePanel {
                         .child(s_name.clone())
                         .on_click(move |_, window, _| {
                             *cell.borrow_mut() = s_name.clone();
+                            window.refresh();
+                        })
+                }),
+            );
+
+            let agent_row = h_flex().gap_2().flex_wrap().children(
+                agent_choices.iter().enumerate().map(|(i, choice)| {
+                    let choice_val = choice.clone();
+                    let on = current_agent == choice_val;
+                    let cell = agent_cell.clone();
+                    let label = match &choice_val {
+                        None => t!("studio.agent_default", agent = default_agent_cmd.as_str())
+                            .to_string(),
+                        Some(name) => name.clone(),
+                    };
+                    h_flex()
+                        .id(("dlg-agent", i))
+                        .flex_none()
+                        .h(px(30.))
+                        .px_2p5()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(radius)
+                        .border_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(on, |el| {
+                            el.border_color(theme.primary)
+                                .bg(theme.primary.opacity(0.14))
+                                .text_color(theme.foreground)
+                                .font_medium()
+                        })
+                        .when(!on, |el| {
+                            el.border_color(theme.border)
+                                .bg(theme.muted.opacity(0.25))
+                                .text_color(muted)
+                                .hover(|h| h.bg(theme.muted.opacity(0.5)))
+                        })
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(if on { theme.primary } else { theme.border }),
+                        )
+                        .child(label)
+                        .on_click(move |_, window, _| {
+                            *cell.borrow_mut() = choice_val.clone();
                             window.refresh();
                         })
                 }),
@@ -2065,6 +2144,7 @@ impl QueuePanel {
             let duration_save = duration_input.clone();
             let prompt_save = prompt_input.clone();
             let skill_save = skill_cell.clone();
+            let agent_save = agent_cell.clone();
             let aspect_save = aspect_cell.clone();
             let exp_save = auto_export.clone();
             let cov_save = auto_cover.clone();
@@ -2208,6 +2288,10 @@ impl QueuePanel {
                                     skill_row.into_any_element(),
                                 ))
                                 .child(form_row(
+                                    t!("studio.field_agent").to_string(),
+                                    agent_row.into_any_element(),
+                                ))
+                                .child(form_row(
                                     t!("studio.field_aspect").to_string(),
                                     aspect_group.into_any_element(),
                                 )),
@@ -2261,6 +2345,7 @@ impl QueuePanel {
                     let duration = duration_save.read(cx).value().trim().to_string();
                     let prompt = prompt_save.read(cx).value().trim().to_string();
                     let skill = skill_save.borrow().clone();
+                    let agent = agent_save.borrow().clone();
                     let aspect = aspect_save.borrow().clone();
                     let exp = exp_save.get();
                     let cov = cov_save.get();
@@ -2283,6 +2368,7 @@ impl QueuePanel {
                                 "duration_hint": duration,
                                 "prompt": prompt,
                                 "skill": skill,
+                                "agent": agent,
                                 "aspect": aspect,
                                 "auto_export": exp,
                                 "auto_cover": cov,
@@ -2299,6 +2385,7 @@ impl QueuePanel {
                                 TaskProposal {
                                     title,
                                     skill: Some(skill),
+                                    agent,
                                     genre: Some(genre),
                                     duration_hint: Some(duration),
                                     aspect: Some(aspect),
@@ -3690,6 +3777,9 @@ impl QueuePanel {
                     .flex_wrap()
                     .items_center()
                     .child(Tag::secondary().small().child(task.skill.clone()))
+                    .when_some(task.agent.clone(), |el, agent| {
+                        el.child(Tag::secondary().outline().small().child(agent))
+                    })
                     .when_some(task.remake_of.clone(), |el, origin| {
                         el.child(
                             Tag::warning()
@@ -3954,6 +4044,9 @@ impl QueuePanel {
                             .gap_2()
                             .items_center()
                             .child(stage_tag)
+                            .when_some(task.agent.clone(), |el, agent| {
+                                el.child(Tag::secondary().outline().small().child(agent))
+                            })
                             .when_some(task.remake_of.clone(), |el, origin| {
                                 el.child(
                                     Tag::warning()

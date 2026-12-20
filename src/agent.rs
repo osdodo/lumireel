@@ -287,9 +287,9 @@ impl AgentPanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(2500))
                     .await;
-                let _ = view.update(cx, |view, _| {
+                let _ = view.update(cx, |view, cx| {
                     if view.exit_status().is_none() {
-                        view.submit_text(&text);
+                        view.submit_text(&text, cx);
                     }
                 });
             }));
