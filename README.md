@@ -46,6 +46,17 @@ previews and renders it.
 - **Live preview** — edits on disk are picked up automatically.
 - **One-command export** — `reel render` writes an MP4 via `ffmpeg`, including the audio mix.
 
+## Task Studio
+
+Ask the agent for video ideas, review the suggestions, and queue the ones you want.
+Choose how many tasks can run at once. If a platform needs you to sign in, Task Studio
+alerts you. You can open the exported MP4 and both cover sizes from each completed task.
+Uploads are saved as drafts for you to review before publishing.
+
+<p align="center">
+  <img src="assets/studio-demo.gif" alt="Task Studio queues three video ideas, runs two tasks in parallel, and saves drafts after a sign-in prompt" width="960">
+</p>
+
 ## How a video works
 
 Each project is a folder containing one HTML page with a single `<canvas>` and a
