@@ -358,17 +358,38 @@ fn dedup_sort_platforms(platforms: Vec<PublishPlatform>) -> Vec<PublishPlatform>
     out
 }
 
+pub const MIN_CONCURRENCY: usize = 1;
+pub const MAX_CONCURRENCY: usize = 4;
+
+fn default_max_concurrency() -> usize {
+    MIN_CONCURRENCY
+}
+
 /// Persistent state of the candidate pool and work queue.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueueState {
     #[serde(default)]
     pub next_seq: u64,
     #[serde(default)]
     pub tasks: Vec<VideoTask>,
+    /// Maximum number of tasks allowed to run concurrently (`1..=4`).
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
     /// Whether the scheduler automatically starts the next queued task.
     /// Always reset to `false` on app restart so nothing runs unattended unexpectedly.
     #[serde(skip)]
     pub running: bool,
+}
+
+impl Default for QueueState {
+    fn default() -> Self {
+        Self {
+            next_seq: 0,
+            tasks: Vec::new(),
+            max_concurrency: MIN_CONCURRENCY,
+            running: false,
+        }
+    }
 }
 
 impl QueueState {
@@ -387,8 +408,20 @@ impl QueueState {
                 task.stage = TaskStage::Paused;
             }
         }
+        state.max_concurrency = state
+            .max_concurrency
+            .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
         state.running = false;
         state
+    }
+
+    pub fn effective_max_concurrency(&self) -> usize {
+        self.max_concurrency
+            .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY)
+    }
+
+    pub fn set_max_concurrency(&mut self, limit: usize) {
+        self.max_concurrency = limit.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
     }
 
     /// Atomically persist to `<library_dir>/.reel-queue/state.json`.
@@ -672,8 +705,8 @@ impl QueueState {
         false
     }
 
-    pub fn active_task(&self) -> Option<&VideoTask> {
-        self.tasks.iter().find(|t| t.stage.is_active())
+    pub fn active_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.stage.is_active()).count()
     }
 
     pub fn next_queued(&self) -> Option<&VideoTask> {
@@ -1010,6 +1043,33 @@ mod tests {
         assert_ne!(cloned.id, remake.id);
         assert_eq!(cloned.stage, TaskStage::Draft);
         assert_eq!(cloned.remake_of.as_deref(), Some(remake.id.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrency_limit_clamps_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumireel-queue-concurrency-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut state = QueueState::default();
+        assert_eq!(state.effective_max_concurrency(), 1);
+
+        state.set_max_concurrency(0);
+        assert_eq!(state.effective_max_concurrency(), MIN_CONCURRENCY);
+
+        state.set_max_concurrency(99);
+        assert_eq!(state.effective_max_concurrency(), MAX_CONCURRENCY);
+
+        state.set_max_concurrency(3);
+        state.save(&dir).unwrap();
+
+        let loaded = QueueState::load(&dir);
+        assert_eq!(loaded.effective_max_concurrency(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

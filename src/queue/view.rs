@@ -5,7 +5,7 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -38,8 +38,8 @@ use crate::{
     history, library,
     notify::{self, NotifyKind},
     queue::{
-        BlockInfo, DuplicateMatch, PublishPlatform, QueueState, TaskProposal, TaskStage, VideoTask,
-        ensure_planner_workspace, now_secs,
+        BlockInfo, DuplicateMatch, MAX_CONCURRENCY, MIN_CONCURRENCY, PublishPlatform, QueueState,
+        TaskProposal, TaskStage, VideoTask, ensure_planner_workspace, now_secs,
         runner::{self, build_term_spec, worker_launch_command},
     },
     server::{RenderOptions, ServerHandle},
@@ -112,8 +112,16 @@ pub struct QueuePanel {
     /// When `Some(task_id)`, the left terminal pane shows that task's worker terminal instead of
     /// the planner terminal.
     viewing_worker: Option<String>,
-    /// Active background export/cover async task (cancelled if dropped).
-    _stage_task: Option<Task<()>>,
+    /// Active background export/cover async tasks keyed by task id (cancelled if dropped).
+    stage_tasks: HashMap<String, Task<()>>,
+    /// Task currently holding the shared renderer (`server.render`), plus FIFO waiters.
+    active_export: Option<String>,
+    pending_exports: VecDeque<String>,
+    /// Task currently holding `ego-browser` for draft upload, plus FIFO waiters.
+    active_upload: Option<String>,
+    pending_uploads: VecDeque<String>,
+    /// Re-entrancy guard while filling concurrent queue slots.
+    dispatching: bool,
 
     columns: Entity<ResizableState>,
     /// True while the user is currently viewing Task Studio (used for OS notification suppression).
@@ -185,7 +193,12 @@ impl QueuePanel {
             _planner_handoff_submit: None,
             workers: HashMap::new(),
             viewing_worker: None,
-            _stage_task: None,
+            stage_tasks: HashMap::new(),
+            active_export: None,
+            pending_exports: VecDeque::new(),
+            active_upload: None,
+            pending_uploads: VecDeque::new(),
+            dispatching: false,
             columns,
             visible: false,
             error: None,
@@ -282,7 +295,11 @@ impl QueuePanel {
     pub fn shutdown(&mut self) {
         self.planner_terminal = None;
         self.workers.clear();
-        self._stage_task = None;
+        self.stage_tasks.clear();
+        self.active_export = None;
+        self.pending_exports.clear();
+        self.active_upload = None;
+        self.pending_uploads.clear();
         let _ = self.state.save(&self.library_dir);
     }
 
@@ -569,7 +586,7 @@ impl QueuePanel {
                 }
                 if !added.is_empty() {
                     self.save_state();
-                    if self.state.active_task().is_none() {
+                    if self.state.active_count() == 0 {
                         self.right_tab = RightTab::Candidates;
                     }
                     cx.notify();
@@ -613,7 +630,7 @@ impl QueuePanel {
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("delete requires `id`"))?;
-                self.delete_task(id, cx);
+                self.delete_task(id, window, cx);
                 Ok(json!({ "deleted": id }))
             }
             "task_progress" => {
@@ -699,24 +716,35 @@ impl QueuePanel {
         cx.notify();
     }
 
+    fn set_max_concurrency(&mut self, limit: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_max_concurrency(limit);
+        self.save_state();
+        if self.state.running {
+            self.dispatch_next(window, cx);
+        }
+        cx.notify();
+    }
+
     fn dispatch_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.running {
+        if !self.state.running || self.dispatching {
             return;
         }
-        if self.state.active_task().is_some() {
-            return;
+        self.dispatching = true;
+        let limit = self.state.effective_max_concurrency();
+        while self.state.active_count() < limit {
+            let Some(next_id) = self.state.next_queued().map(|t| t.id.clone()) else {
+                break;
+            };
+            let next_stage = match self.state.get(&next_id) {
+                Some(task) if task.project_dir.as_ref().is_some_and(|d| d.is_dir()) => {
+                    task.failed_stage.unwrap_or(TaskStage::Producing)
+                }
+                Some(_) => TaskStage::Scaffolding,
+                None => break,
+            };
+            self.start_stage(&next_id, next_stage, window, cx);
         }
-        let Some(next_id) = self.state.next_queued().map(|t| t.id.clone()) else {
-            return;
-        };
-        let next_stage = match self.state.get(&next_id) {
-            Some(task) if task.project_dir.as_ref().is_some_and(|d| d.is_dir()) => {
-                task.failed_stage.unwrap_or(TaskStage::Producing)
-            }
-            Some(_) => TaskStage::Scaffolding,
-            None => return,
-        };
-        self.start_stage(&next_id, next_stage, window, cx);
+        self.dispatching = false;
     }
 
     fn start_stage(
@@ -817,6 +845,27 @@ impl QueuePanel {
         };
         // Drop production worker once we move to export.
         self.drop_worker(&task.id);
+
+        // Serialize MP4 exports because `server.render` shares a single browser renderer and
+        // progress counter. Other concurrent tasks keep producing or generating covers meantime.
+        if let Some(holder) = self.active_export.as_deref()
+            && holder != task.id
+        {
+            if !self.pending_exports.iter().any(|id| id == &task.id) {
+                self.pending_exports.push_back(task.id.clone());
+            }
+            if let Some(entry) = self.state.get_mut(&task.id) {
+                entry.status_text = t!("studio.status_waiting_export").to_string();
+                entry.touch();
+            }
+            self.save_state();
+            cx.notify();
+            return;
+        }
+
+        self.pending_exports.retain(|id| id != &task.id);
+        self.active_export = Some(task.id.clone());
+
         let options = RenderOptions {
             fps: 30.0,
             out: None,
@@ -830,7 +879,8 @@ impl QueuePanel {
             let _ = done_tx.send(render_server.render(&project_name, &options));
         });
         let task_id = task.id.clone();
-        self._stage_task = Some(cx.spawn_in(window, async move |this, cx| {
+        let task_id_key = task_id.clone();
+        let stage_task = cx.spawn_in(window, async move |this, cx| {
             let result = loop {
                 if let Ok(result) = done_rx.try_recv() {
                     break result;
@@ -861,7 +911,10 @@ impl QueuePanel {
                 }
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this._stage_task = None;
+                this.stage_tasks.remove(&task_id);
+                if this.active_export.as_deref() == Some(task_id.as_str()) {
+                    this.active_export = None;
+                }
                 match result {
                     Ok(done) => {
                         let next = if let Some(entry) = this.state.get_mut(&task_id) {
@@ -881,8 +934,10 @@ impl QueuePanel {
                         this.fail_task(&task_id, format!("{err:#}"), window, cx);
                     }
                 }
+                this.pump_pending_exports(window, cx);
             });
-        }));
+        });
+        self.stage_tasks.insert(task_id_key, stage_task);
     }
 
     fn run_cover_generation(
@@ -895,28 +950,68 @@ impl QueuePanel {
             self.fail_task(&task.id, "项目路径缺失，无法生成封面".into(), window, cx);
             return;
         };
+        let has_image_service = !self.services.image.url.trim().is_empty();
+        if let Err(err) = runner::write_cover_brief(&project_dir, &task, has_image_service) {
+            self.fail_task(&task.id, format!("{err:#}"), window, cx);
+            return;
+        }
+        let instruction = "请阅读 .reel/cover_task.md，为当前视频生成封面（9:16 竖版和 16:9 横版），注意要全部显示：所有标题文字与核心主体必须完整落在画面安全区域内，四周留白充足、绝不超出或被裁切；生成后请亲自看图验收确认美观无错字，再执行 `reel task done --stage cover` 上报完成。";
+        self.spawn_worker(
+            &task.id,
+            TaskStage::CoverGenerating,
+            &project_dir,
+            instruction,
+            window,
+            cx,
+        );
+    }
+
+    fn finalize_cover_and_advance(
+        &mut self,
+        id: &str,
+        message: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.state.get(id).cloned() else {
+            return;
+        };
+        let Some(project_dir) = task.project_dir.clone() else {
+            let next = TaskStage::CoverGenerating.next_stage(&task);
+            if next == TaskStage::Completed {
+                self.finish_task(id, window, cx);
+            } else {
+                self.start_stage(id, next, window, cx);
+            }
+            return;
+        };
         let mp4_path = task.outputs.mp4_path.clone().unwrap_or_else(|| {
             project_dir.join(format!(
                 "{}.mp4",
                 task.project_name.as_deref().unwrap_or("video")
             ))
         });
+
         let (done_tx, done_rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = done_tx.send(runner::generate_covers(&project_dir, &mp4_path));
+            let _ = done_tx.send(runner::collect_generated_covers(&project_dir, &mp4_path));
         });
-        let task_id = task.id.clone();
-        self._stage_task = Some(cx.spawn_in(window, async move |this, cx| {
+        let task_id = id.to_string();
+        let task_id_key = task_id.clone();
+        let stage_task = cx.spawn_in(window, async move |this, cx| {
             let result = done_rx.recv_async().await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this._stage_task = None;
+                this.stage_tasks.remove(&task_id);
                 match result {
                     Ok(Ok(covers)) => {
                         let next = if let Some(entry) = this.state.get_mut(&task_id) {
                             entry.outputs.cover_vertical = Some(covers.vertical_9x16);
                             entry.outputs.cover_horizontal = Some(covers.horizontal_16x9);
                             entry.progress = 88;
-                            entry.status_text = t!("studio.cover_done").to_string();
+                            entry.status_text = message
+                                .clone()
+                                .unwrap_or_else(|| t!("studio.cover_done").to_string());
+                            entry.blocked = None;
                             entry.touch();
                             Some(TaskStage::CoverGenerating.next_stage(entry))
                         } else {
@@ -924,7 +1019,11 @@ impl QueuePanel {
                         };
                         this.save_state();
                         if let Some(next) = next {
-                            this.start_stage(&task_id, next, window, cx);
+                            if next == TaskStage::Completed {
+                                this.finish_task(&task_id, window, cx);
+                            } else {
+                                this.start_stage(&task_id, next, window, cx);
+                            }
                         }
                     }
                     Ok(Err(err)) => {
@@ -933,7 +1032,8 @@ impl QueuePanel {
                     Err(_) => {}
                 }
             });
-        }));
+        });
+        self.stage_tasks.insert(task_id_key, stage_task);
     }
 
     fn run_uploading(
@@ -946,10 +1046,32 @@ impl QueuePanel {
             self.fail_task(&task.id, "项目路径缺失，无法上传草稿".into(), window, cx);
             return;
         };
-        if !task.should_upload_draft() {
+        let has_pending_platforms = task
+            .publish_platforms
+            .iter()
+            .any(|p| !task.outputs.uploaded_drafts.contains(p));
+        if !task.should_upload_draft() || !has_pending_platforms {
             self.finish_task(&task.id, window, cx);
             return;
         }
+        // Serialize browser uploads so concurrent tasks never contend over the shared `ego-browser`.
+        if let Some(holder) = self.active_upload.as_deref()
+            && holder != task.id
+        {
+            if !self.pending_uploads.iter().any(|id| id == &task.id) {
+                self.pending_uploads.push_back(task.id.clone());
+            }
+            if let Some(entry) = self.state.get_mut(&task.id) {
+                entry.status_text = t!("studio.status_waiting_upload").to_string();
+                entry.touch();
+            }
+            self.save_state();
+            cx.notify();
+            return;
+        }
+        self.pending_uploads.retain(|id| id != &task.id);
+        self.active_upload = Some(task.id.clone());
+
         if let Err(err) = runner::write_upload_brief(&project_dir, &task) {
             self.fail_task(&task.id, format!("{err:#}"), window, cx);
             return;
@@ -963,6 +1085,69 @@ impl QueuePanel {
             window,
             cx,
         );
+    }
+
+    fn pump_pending_exports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_export.is_some() {
+            return;
+        }
+        while let Some(next_id) = self.pending_exports.pop_front() {
+            let Some(task) = self.state.get(&next_id).cloned() else {
+                continue;
+            };
+            if task.stage != TaskStage::Exporting {
+                continue;
+            }
+            if let Some(entry) = self.state.get_mut(&next_id) {
+                entry.status_text = stage_status_text(TaskStage::Exporting);
+                entry.touch();
+            }
+            self.run_exporting(task, window, cx);
+            break;
+        }
+    }
+
+    fn pump_pending_uploads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_upload.is_some() {
+            return;
+        }
+        while let Some(next_id) = self.pending_uploads.pop_front() {
+            let Some(task) = self.state.get(&next_id).cloned() else {
+                continue;
+            };
+            if task.stage != TaskStage::Uploading {
+                continue;
+            }
+            if let Some(entry) = self.state.get_mut(&next_id) {
+                entry.status_text = stage_status_text(TaskStage::Uploading);
+                entry.touch();
+            }
+            self.run_uploading(task, window, cx);
+            break;
+        }
+    }
+
+    fn release_export_slot(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_exports.retain(|item| item != id);
+        if self.active_export.as_deref() == Some(id) {
+            self.active_export = None;
+            self.pump_pending_exports(window, cx);
+        }
+    }
+
+    fn release_upload_slot(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_uploads.retain(|item| item != id);
+        if self.active_upload.as_deref() == Some(id) {
+            self.active_upload = None;
+            self.pump_pending_uploads(window, cx);
+        }
+    }
+
+    fn release_task_resources(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_worker(id);
+        self.stage_tasks.remove(id);
+        self.release_export_slot(id, window, cx);
+        self.release_upload_slot(id, window, cx);
     }
 
     fn spawn_worker(
@@ -1157,9 +1342,18 @@ impl QueuePanel {
 
         let completed_stage = match stage_hint {
             Some("producing") => TaskStage::Producing,
+            Some("cover") | Some("cover_generating") => TaskStage::CoverGenerating,
             Some("uploading") => TaskStage::Uploading,
             _ => current,
         };
+        if completed_stage == TaskStage::CoverGenerating {
+            task.blocked = None;
+            task.touch();
+            self.save_state();
+            self.drop_worker(id);
+            self.finalize_cover_and_advance(id, message, window, cx);
+            return Ok(());
+        }
         if let Some(msg) = message {
             task.status_text = msg;
         }
@@ -1234,7 +1428,7 @@ impl QueuePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drop_worker(id);
+        self.release_task_resources(id, window, cx);
         let Some(task) = self.state.get_mut(id) else {
             return;
         };
@@ -1266,7 +1460,7 @@ impl QueuePanel {
     }
 
     fn finish_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.drop_worker(id);
+        self.release_task_resources(id, window, cx);
         let Some(task) = self.state.get_mut(id) else {
             return;
         };
@@ -1357,7 +1551,11 @@ impl QueuePanel {
                 .unwrap_or(TaskStage::Producing),
             other => other,
         };
-        self.drop_worker(id);
+        self.release_task_resources(id, window, cx);
+        if base == TaskStage::CoverGenerating {
+            self.finalize_cover_and_advance(id, None, window, cx);
+            return;
+        }
         let next = base.next_stage(&task);
         if next == TaskStage::Completed {
             self.finish_task(id, window, cx);
@@ -1366,11 +1564,27 @@ impl QueuePanel {
         }
     }
 
-    fn delete_task(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.drop_worker(id);
+    fn regenerate_cover(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(task) = self.state.get_mut(id) {
+            if task.project_dir.is_none() {
+                return;
+            }
+            task.auto_cover = true;
+            task.touch();
+        } else {
+            return;
+        }
+        self.start_stage(id, TaskStage::CoverGenerating, window, cx);
+        self.viewing_worker = Some(id.to_string());
+        self.focus_terminal(window, cx);
+    }
+
+    fn delete_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_task_resources(id, window, cx);
         self.selected_drafts.remove(id);
         self.state.remove(id);
         self.save_state();
+        self.dispatch_next(window, cx);
         cx.notify();
     }
 
@@ -1403,9 +1617,9 @@ impl QueuePanel {
                         .danger()
                         .label(confirm_label.clone()),
                 ))
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     if let Some(this) = weak.upgrade() {
-                        this.update(cx, |this, cx| this.delete_task(&id, cx));
+                        this.update(cx, |this, cx| this.delete_task(&id, window, cx));
                     }
                     true
                 })
@@ -2851,12 +3065,111 @@ impl QueuePanel {
             }
         };
 
+        let worker_tabs: Vec<(String, String, bool)> = self
+            .state
+            .tasks
+            .iter()
+            .filter(|t| self.workers.contains_key(&t.id))
+            .map(|t| (t.id.clone(), t.title.clone(), t.stage == TaskStage::Blocked))
+            .collect();
+
+        let worker_strip = (!worker_tabs.is_empty()).then(|| {
+            let viewing = self.viewing_worker.as_deref();
+            let planner_active = viewing.is_none();
+            h_flex()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .gap_1p5()
+                .flex_wrap()
+                .items_center()
+                .bg(theme.sidebar.opacity(0.55))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .id("term-tab-planner")
+                        .flex_none()
+                        .h(px(22.))
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_xs()
+                        .border_1()
+                        .when(planner_active, |el| {
+                            el.bg(theme.background)
+                                .border_color(theme.border)
+                                .text_color(theme.foreground)
+                                .font_medium()
+                        })
+                        .when(!planner_active, |el| {
+                            el.border_color(transparent_black())
+                                .text_color(theme.muted_foreground)
+                                .hover(|h| h.text_color(theme.foreground))
+                        })
+                        .child(t!("studio.planner_terminal").to_string())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.viewing_worker = None;
+                            this.focus_terminal(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .children(worker_tabs.into_iter().enumerate().map(
+                    |(idx, (task_id, title, is_blocked))| {
+                        let is_active = viewing == Some(task_id.as_str());
+                        let dot_color = if is_blocked {
+                            theme.warning
+                        } else {
+                            theme.success
+                        };
+                        let id_for_click = task_id.clone();
+                        h_flex()
+                            .id(("term-tab-worker", idx))
+                            .flex_none()
+                            .h(px(22.))
+                            .px_2()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .border_1()
+                            .when(is_active, |el| {
+                                el.bg(theme.background)
+                                    .border_color(if is_blocked {
+                                        theme.warning.opacity(0.5)
+                                    } else {
+                                        theme.border
+                                    })
+                                    .text_color(theme.foreground)
+                                    .font_medium()
+                            })
+                            .when(!is_active, |el| {
+                                el.border_color(transparent_black())
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|h| h.text_color(theme.foreground))
+                            })
+                            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                            .child(clip_text(&title, 18))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.planner_history_open = false;
+                                this.viewing_worker = Some(id_for_click.clone());
+                                this.focus_terminal(window, cx);
+                                cx.notify();
+                            }))
+                    },
+                ))
+        });
+
         v_flex()
             .size_full()
             .bg(theme.background)
             .border_r_1()
             .border_color(theme.border)
             .child(header)
+            .when_some(worker_strip, |el, strip| el.child(strip))
             .when_some(self.planner_error.clone(), |el, err| {
                 el.child(
                     div()
@@ -2908,6 +3221,35 @@ impl QueuePanel {
                 .child(label)
         };
 
+        let max_concurrency = self.state.effective_max_concurrency();
+        let weak_conc = cx.entity().downgrade();
+        let concurrency_picker = Button::new("queue-concurrency")
+            .xsmall()
+            .outline()
+            .icon(Lucide::Layers)
+            .label(t!("studio.concurrency_label", count = max_concurrency).to_string())
+            .dropdown_caret(true)
+            .tooltip(t!("studio.concurrency_tooltip").to_string())
+            .dropdown_menu(move |mut menu, _, _| {
+                for n in MIN_CONCURRENCY..=MAX_CONCURRENCY {
+                    let weak = weak_conc.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(
+                            t!("studio.concurrency_option", count = n).to_string(),
+                        )
+                        .checked(n == max_concurrency)
+                        .on_click(move |_, window, cx| {
+                            if let Some(this) = weak.upgrade() {
+                                this.update(cx, |this, cx| {
+                                    this.set_max_concurrency(n, window, cx);
+                                });
+                            }
+                        }),
+                    );
+                }
+                menu
+            });
+
         let header = h_flex()
             .h(px(36.))
             .flex_none()
@@ -2955,9 +3297,23 @@ impl QueuePanel {
                     )
                     .when(blocked_count > 0, |el| {
                         el.child(
-                            Tag::danger().small().child(
-                                t!("studio.blocked_badge", count = blocked_count).to_string(),
-                            ),
+                            h_flex()
+                                .flex_none()
+                                .h(px(22.))
+                                .px_2()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.danger.opacity(0.38))
+                                .bg(theme.danger.opacity(0.12))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.danger)
+                                .child(div().size(px(5.5)).rounded_full().bg(theme.danger))
+                                .child(
+                                    t!("studio.blocked_badge", count = blocked_count).to_string(),
+                                ),
                         )
                     }),
             )
@@ -2975,6 +3331,7 @@ impl QueuePanel {
                                 this.open_task_dialog(None, window, cx);
                             })),
                     )
+                    .child(concurrency_picker)
                     .child(
                         Button::new("toggle-queue-run")
                             .xsmall()
@@ -3436,25 +3793,77 @@ impl QueuePanel {
             .iter()
             .filter(|t| t.stage == TaskStage::Completed)
             .count();
+        let active_count = self.state.active_count();
+        let max_concurrency = self.state.effective_max_concurrency();
 
         let mut list = v_flex().gap_2p5().child(
             h_flex()
                 .items_center()
                 .justify_between()
                 .child(
-                    div().text_xs().text_color(muted).child(
-                        t!(
-                            "studio.queue_summary",
-                            running = if self.state.running {
-                                t!("studio.queue_running").to_string()
-                            } else {
-                                t!("studio.queue_paused").to_string()
-                            },
-                            total = items.len(),
-                            done = completed_count
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div().text_xs().text_color(muted).child(
+                                t!(
+                                    "studio.queue_summary",
+                                    running = if self.state.running {
+                                        t!("studio.queue_running").to_string()
+                                    } else {
+                                        t!("studio.queue_paused").to_string()
+                                    },
+                                    total = items.len(),
+                                    done = completed_count
+                                )
+                                .to_string(),
+                            ),
                         )
-                        .to_string(),
-                    ),
+                        .when(active_count > 0 || max_concurrency > 1, |el| {
+                            el.child(
+                                h_flex()
+                                    .h(px(20.))
+                                    .px_1p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if active_count > 0 {
+                                        theme.success.opacity(0.35)
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if active_count > 0 {
+                                        theme.success.opacity(0.08)
+                                    } else {
+                                        theme.muted.opacity(0.25)
+                                    })
+                                    .text_size(px(11.))
+                                    .text_color(if active_count > 0 {
+                                        theme.success
+                                    } else {
+                                        muted
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(5.))
+                                            .rounded_full()
+                                            .bg(if active_count > 0 {
+                                                theme.success
+                                            } else {
+                                                muted.opacity(0.6)
+                                            }),
+                                    )
+                                    .child(
+                                        t!(
+                                            "studio.concurrency_active",
+                                            active = active_count,
+                                            limit = max_concurrency
+                                        )
+                                        .to_string(),
+                                    ),
+                            )
+                        }),
                 )
                 .when(completed_count > 0, |el| {
                     el.child(
@@ -3488,20 +3897,7 @@ impl QueuePanel {
         let is_done = task.stage == TaskStage::Completed;
         let has_worker = self.workers.contains_key(&task.id);
 
-        let stage_tag = match task.stage {
-            TaskStage::Queued => Tag::secondary().small().child(stage_label(task.stage)),
-            TaskStage::Scaffolding
-            | TaskStage::Producing
-            | TaskStage::Exporting
-            | TaskStage::CoverGenerating
-            | TaskStage::Uploading => Tag::info().small().child(stage_label(task.stage)),
-            TaskStage::Completed => Tag::success().small().child(stage_label(task.stage)),
-            TaskStage::Blocked => Tag::warning().small().child(stage_label(task.stage)),
-            TaskStage::Failed => Tag::danger().small().child(stage_label(task.stage)),
-            TaskStage::Paused | TaskStage::Draft => {
-                Tag::secondary().outline().small().child(stage_label(task.stage))
-            }
-        };
+        let stage_tag = queue_stage_pill(task.stage, theme);
 
         let bar_color = if is_blocked {
             theme.warning
@@ -3510,7 +3906,7 @@ impl QueuePanel {
         } else if is_done {
             theme.success
         } else {
-            theme.primary
+            theme.foreground.opacity(0.85)
         };
         let pct_ratio = (task.progress as f32 / 100.0).clamp(0.0, 1.0);
 
@@ -3521,28 +3917,35 @@ impl QueuePanel {
         let id_next = task.id.clone();
         let id_back = task.id.clone();
         let id_remake = task.id.clone();
+        let id_regen_cover = task.id.clone();
         let id_del = task.id.clone();
         let open_dir = task.project_dir.clone();
+        let can_regen_cover = !task.stage.is_active() && task.project_dir.is_some();
         let mp4_path = task.outputs.mp4_path.clone();
         let cover_v = task.outputs.cover_vertical.clone();
         let cover_h = task.outputs.cover_horizontal.clone();
 
         v_flex()
             .id(("queue-card", idx))
-            .p_3()
-            .gap_2()
+            .px_3p5()
+            .py_3()
+            .gap_2p5()
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(if is_blocked {
-                theme.warning
+                theme.warning.opacity(0.45)
             } else if is_failed {
-                theme.danger
+                theme.danger.opacity(0.45)
             } else if task.stage.is_active() {
-                theme.primary.opacity(0.7)
+                theme.foreground.opacity(0.22)
             } else {
                 theme.border
             })
-            .bg(theme.sidebar.opacity(0.5))
+            .bg(if task.stage.is_active() {
+                theme.sidebar.opacity(0.72)
+            } else {
+                theme.sidebar.opacity(0.48)
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -3682,13 +4085,13 @@ impl QueuePanel {
             // Progress bar + live status text
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         div()
                             .w_full()
-                            .h(px(6.))
+                            .h(px(4.))
                             .rounded_full()
-                            .bg(theme.muted)
+                            .bg(theme.muted.opacity(0.6))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -3700,7 +4103,9 @@ impl QueuePanel {
                     )
                     .child(
                         h_flex()
+                            .gap_2()
                             .justify_between()
+                            .items_center()
                             .text_xs()
                             .text_color(muted)
                             .child(
@@ -3714,6 +4119,7 @@ impl QueuePanel {
                                 div()
                                     .flex_none()
                                     .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.foreground.opacity(0.72))
                                     .child(format!("{}%", task.progress)),
                             ),
                     ),
@@ -3721,13 +4127,12 @@ impl QueuePanel {
             // Selected upload-draft platforms (editable while not yet uploading/completed)
             .child(
                 h_flex()
-                    .mt_0p5()
                     .pt_2()
                     .gap_1p5()
                     .items_center()
                     .flex_wrap()
                     .border_t_1()
-                    .border_color(theme.border.opacity(0.55))
+                    .border_color(theme.border.opacity(0.45))
                     .child(
                         div()
                             .text_xs()
@@ -3761,7 +4166,7 @@ impl QueuePanel {
                         } else {
                             row.children(task.publish_platforms.iter().map(|p| {
                                 let name = t!(p.label_key()).to_string();
-                                Tag::info().outline().small().child(format!("✓ {name}"))
+                                skill_detail_pill(format!("✓ {name}"), false, theme)
                             }))
                         }
                     }),
@@ -3904,6 +4309,19 @@ impl QueuePanel {
                                         }),
                                 )
                             })
+                            .when(can_regen_cover, |row| {
+                                let id_cov = id_regen_cover.clone();
+                                row.child(
+                                    Button::new(("out-cov-regen", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::RefreshCw)
+                                        .label(t!("studio.regenerate_cover").to_string())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.regenerate_cover(&id_cov, window, cx);
+                                        })),
+                                )
+                            })
                             .when(!task.outputs.uploaded_drafts.is_empty(), |row| {
                                 let names = task
                                     .outputs
@@ -3912,8 +4330,9 @@ impl QueuePanel {
                                     .map(|p| t!(p.label_key()).to_string())
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                row.child(Tag::success().outline().small().child(
+                                row.child(subtle_feature_pill(
                                     t!("studio.draft_saved_tag", platforms = names).to_string(),
+                                    theme,
                                 ))
                             }),
                     )
@@ -3996,15 +4415,15 @@ fn platform_pill(
         .cursor_pointer()
         .text_xs()
         .when(selected, |el| {
-            el.border_color(theme.primary.opacity(0.65))
-                .bg(theme.primary.opacity(0.16))
+            el.border_color(theme.foreground.opacity(0.35))
+                .bg(theme.foreground.opacity(0.10))
                 .text_color(theme.foreground)
                 .font_medium()
                 .child(
                     div()
                         .text_size(px(10.))
                         .font_bold()
-                        .text_color(theme.primary)
+                        .text_color(theme.foreground.opacity(0.85))
                         .child("✓"),
                 )
         })
@@ -4015,6 +4434,64 @@ fn platform_pill(
                 .hover(|h| h.bg(theme.muted.opacity(0.45)))
         })
         .child(name)
+}
+
+/// Restrained, high-contrast status badge for queue cards (avoids loud solid-color tags).
+fn queue_stage_pill(stage: TaskStage, theme: &gpui_kit::component::Theme) -> AnyElement {
+    let label = stage_label(stage);
+    let base = h_flex()
+        .flex_none()
+        .h(px(22.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .text_xs()
+        .font_medium();
+
+    match stage {
+        TaskStage::Scaffolding
+        | TaskStage::Producing
+        | TaskStage::Exporting
+        | TaskStage::CoverGenerating
+        | TaskStage::Uploading => base
+            .border_color(theme.foreground.opacity(0.2))
+            .bg(theme.muted.opacity(0.55))
+            .text_color(theme.foreground)
+            .child(div().size(px(5.5)).rounded_full().bg(theme.success))
+            .child(label),
+        TaskStage::Completed => base
+            .border_color(theme.success.opacity(0.32))
+            .bg(theme.success.opacity(0.10))
+            .text_color(theme.success)
+            .child(div().size(px(5.5)).rounded_full().bg(theme.success))
+            .child(label),
+        TaskStage::Blocked => base
+            .border_color(theme.warning.opacity(0.38))
+            .bg(theme.warning.opacity(0.12))
+            .text_color(theme.warning)
+            .child(div().size(px(5.5)).rounded_full().bg(theme.warning))
+            .child(label),
+        TaskStage::Failed => base
+            .border_color(theme.danger.opacity(0.38))
+            .bg(theme.danger.opacity(0.12))
+            .text_color(theme.danger)
+            .child(div().size(px(5.5)).rounded_full().bg(theme.danger))
+            .child(label),
+        TaskStage::Queued | TaskStage::Paused | TaskStage::Draft => base
+            .border_color(theme.border)
+            .bg(theme.muted.opacity(0.32))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .size(px(5.5))
+                    .rounded_full()
+                    .bg(theme.muted_foreground.opacity(0.55)),
+            )
+            .child(label),
+    }
+    .into_any_element()
 }
 
 /// Calm, low-saturation status pill for automated pipeline features on candidate cards.

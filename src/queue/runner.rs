@@ -80,7 +80,7 @@ pub fn write_production_brief(project_dir: &Path, task: &VideoTask) -> Result<Pa
               reel task block --kind confirm --reason \"<具体说明需要用户处理什么>\"\n\
               ```\n\
          4. 制作完成后务必运行 `reel peek` 检查画面（首帧精彩不黑屏、主体/标题/字幕水平居中、无错位/报错），修复到干净为止。\n\
-         5. **不要手动运行 `reel render` 或上传发布**（Lumireel 队列会在下一步自动导出 MP4、智能抽帧生成 9:16/16:9 封面并上传保存草稿）。\n\
+         5. **不要手动运行 `reel render` 或上传发布**（Lumireel 队列会在下一步自动导出 MP4、由 Agent 专项生成并验收 9:16/16:9 封面并上传保存草稿）。\n\
          6. 全部制作与 `reel peek` 检查通过后，运行以下命令通知队列进入导出阶段：\n\
             ```bash\n\
             reel task done --stage producing --message \"视频制作与校验完成\"\n\
@@ -104,6 +104,137 @@ pub fn write_production_brief(project_dir: &Path, task: &VideoTask) -> Result<Pa
     let path = reel_dir.join("task.md");
     fs::write(&path, brief)?;
     Ok(path)
+}
+
+/// Write `.reel/cover_task.md` instructing the cover agent to create clean, aesthetically strong
+/// 9:16 and 16:9 covers where all text and key visual elements stay 100% visible inside safe margins.
+pub fn write_cover_brief(
+    project_dir: &Path,
+    task: &VideoTask,
+    has_image_service: bool,
+) -> Result<PathBuf> {
+    let reel_dir = project_dir.join(".reel");
+    let publish_dir = reel_dir.join("publish");
+    fs::create_dir_all(&publish_dir)?;
+
+    let vertical_path = publish_dir.join("cover-9x16.png");
+    let horizontal_path = publish_dir.join("cover-16x9.png");
+    let root_cover_path = project_dir.join("cover.png");
+    let image_hint = if has_image_service {
+        "- 当前已配置生图服务（`reel image` 可直接使用），优先用于生成高质感主视觉底图或海报。"
+    } else {
+        "- 当前未配置 `reel image` 生图服务，请优先选用项目 `assets/` 中最清晰的高清视觉素材或用 HTML/Canvas 渲染高质感海报背景，切勿直接截一张带残缺字幕的粗糙视频帧凑数。"
+    };
+
+    let brief = format!(
+        "# 视频封面生成任务：{title}\n\
+         \n\
+         - 任务 ID：`{id}`（已注入环境变量 `LUMIREEL_TASK_ID`）\n\
+         - 视频类型：{genre}\n\
+         - 主画幅：{aspect}\n\
+         - 简介：{summary}\n\
+         {image_hint}\n\
+         \n\
+         ## 目标输出文件（必须生成两个独立构图版本）\n\
+         \n\
+         1. **9:16 竖版封面（1080×1920）**：`{vertical}`\n\
+         2. **16:9 横版封面（1920×1080）**：`{horizontal}`\n\
+         3. **项目主封面副本**：将主画幅对应的那张封面复制到 `{root_cover}`\n\
+         \n\
+         ## 封面核心要求（生成封面，注意要全部显示！）\n\
+         \n\
+         1. **全部显示、绝不超出、绝不裁切**：\n\
+            - 所有标题文字、副标题、关键视觉主体必须 **100% 完整显示在画面中央安全区域内**。\n\
+            - 四周至少保留 **12%–15% 的安全留白边距**（竖版上下额外避开平台 UI 遮挡区），严禁任何文字贴边、超出画布、折行被截断或被画面边缘裁切。\n\
+            - 9:16 与 16:9 必须按各自画幅比例独立排版构图，**严禁把竖图粗暴拉伸或硬裁成横图**，也不要做廉价的模糊大黑边拼接。\n\
+         2. **高级审美与清晰层次**：\n\
+            - 先查看项目 `index.html`、分镜与 `assets/` 素材，让封面色调、构图与视频内容高度统一。\n\
+            - 封面主标题精炼有力（建议 **6–14 个汉字**，分 1–2 行，字号醒目但宁可稍留呼吸感也绝不撑爆行宽），可配简短副标或亮点数字；文字区叠加柔和渐变暗角或半透明衬底，确保极高可读性。\n\
+            - 整体追求电影海报 / 精品专栏封面质感：主体聚焦明确、光影有层次、配色克制高级、无杂乱贴纸和低质描边。\n\
+         3. **推荐生成流程（最稳、字体最锐利、绝不乱码）**：\n\
+            - **优先方案**：先用 `reel image` 生成**不含任何文字**的高质感电影级主视觉底图（分别适配 9:16 与 16:9，提示词强调「主体构图居中、顶部/底部留出简洁标题呼吸空间、无文字无水印」），再用精准测量字宽与安全边距的 HTML/CSS（或 Pillow / Canvas / 无头浏览器截图）将清晰锐利的中文标题排版合成到 `1080×1920` 与 `1920×1080` PNG 上。\n\
+            - **备选方案**：若直接用 `reel image` 生成带字封面，提示词必须明确写清「生成封面，注意所有中文标题文字完整显示在画面安全区域内，四周留白充足，绝不超出边缘、不裁切、无错别字」。\n\
+         4. **强制看图验收（非常关键！）**：\n\
+            - 生成完成后，**必须亲自查看 `{vertical}` 和 `{horizontal}` 两张图片**，逐项确认：\n\
+              - 尺寸与比例正确（9:16 与 16:9）；\n\
+              - **所有文字全部完整显示**，无任何字符溢出、贴边、重叠或错别字；\n\
+              - 构图与配色高级美观、清晰抓人眼球。\n\
+            - 如果发现任何文字超出、模糊、错字或不好看，**必须立刻修正并重新生成**，直到两张封面都满意为止。\n\
+         5. **验收通过后上报完成**：\n\
+            ```bash\n\
+            reel task done --stage cover --message \"9:16 与 16:9 封面已生成并校验\"\n\
+            ```\n",
+        title = task.title,
+        id = task.id,
+        genre = if task.genre.is_empty() {
+            "默认"
+        } else {
+            &task.genre
+        },
+        aspect = task.aspect,
+        summary = if task.summary.is_empty() {
+            &task.title
+        } else {
+            &task.summary
+        },
+        image_hint = image_hint,
+        vertical = vertical_path.display(),
+        horizontal = horizontal_path.display(),
+        root_cover = root_cover_path.display(),
+    );
+    let path = reel_dir.join("cover_task.md");
+    fs::write(&path, brief)?;
+    Ok(path)
+}
+
+/// Collect agent-generated covers from `.reel/publish/` (and project root), safely filling any
+/// missing aspect variant without ever cropping text or edges.
+pub fn collect_generated_covers(project_dir: &Path, mp4_path: &Path) -> Result<GeneratedCovers> {
+    let publish_dir = project_dir.join(".reel").join("publish");
+    fs::create_dir_all(&publish_dir)?;
+    let vertical_9x16 = publish_dir.join("cover-9x16.png");
+    let horizontal_16x9 = publish_dir.join("cover-16x9.png");
+
+    let has_v = vertical_9x16.is_file();
+    let has_h = horizontal_16x9.is_file();
+
+    if has_v && has_h {
+        let root_cover = project_dir.join("cover.png");
+        if !root_cover.is_file() {
+            let _ = fs::copy(&vertical_9x16, &root_cover);
+        }
+        return Ok(GeneratedCovers {
+            vertical_9x16,
+            horizontal_16x9,
+        });
+    }
+
+    if has_v && !has_h {
+        adapt_cover_fit_inside(&vertical_9x16, &horizontal_16x9, 1920, 1080)?;
+        let root_cover = project_dir.join("cover.png");
+        if !root_cover.is_file() {
+            let _ = fs::copy(&vertical_9x16, &root_cover);
+        }
+        return Ok(GeneratedCovers {
+            vertical_9x16,
+            horizontal_16x9,
+        });
+    }
+
+    if has_h && !has_v {
+        adapt_cover_fit_inside(&horizontal_16x9, &vertical_9x16, 1080, 1920)?;
+        let root_cover = project_dir.join("cover.png");
+        if !root_cover.is_file() {
+            let _ = fs::copy(&horizontal_16x9, &root_cover);
+        }
+        return Ok(GeneratedCovers {
+            vertical_9x16,
+            horizontal_16x9,
+        });
+    }
+
+    // Neither variant was written yet — fall back to safe non-cropping cover generation.
+    generate_covers(project_dir, mp4_path)
 }
 
 /// Write `.reel/upload_task.md` instructing the upload agent to drive `lumireel-publish` +
@@ -221,29 +352,10 @@ pub fn generate_covers(project_dir: &Path, mp4_path: &Path) -> Result<GeneratedC
     let vertical_9x16 = publish_dir.join("cover-9x16.png");
     let horizontal_16x9 = publish_dir.join("cover-16x9.png");
 
-    // 9:16 cover (1080x1920)
-    let filter_9x16 = if src_h >= src_w {
-        "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920"
-            .to_string()
-    } else {
-        "[0]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30,eq=brightness=-0.12[bg];\
-         [0]scale=1080:-2:flags=lanczos[fg];\
-         [bg][fg]overlay=0:(H-h)/2"
-            .to_string()
-    };
-    run_cover_filter(&source_image, &vertical_9x16, &filter_9x16, src_h < src_w)?;
-
-    // 16:9 cover (1920x1080)
-    let filter_16x9 = if src_w >= src_h {
-        "scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,crop=1920:1080"
-            .to_string()
-    } else {
-        "[0]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,boxblur=30,eq=brightness=-0.12[bg];\
-         [0]scale=-2:1080:flags=lanczos[fg];\
-         [bg][fg]overlay=(W-w)/2:0"
-            .to_string()
-    };
-    run_cover_filter(&source_image, &horizontal_16x9, &filter_16x9, src_w < src_h)?;
+    // Always fit the full image inside the target canvas (`decrease`) so text and subjects are
+    // never cropped off the edges.
+    adapt_cover_fit_inside(&source_image, &vertical_9x16, 1080, 1920)?;
+    adapt_cover_fit_inside(&source_image, &horizontal_16x9, 1920, 1080)?;
 
     // Also place a primary `cover.png` in the project root if none existed yet, so the user
     // and `lumireel-publish` can find it immediately.
@@ -261,6 +373,37 @@ pub fn generate_covers(project_dir: &Path, mp4_path: &Path) -> Result<GeneratedC
         vertical_9x16,
         horizontal_16x9,
     })
+}
+
+/// Fit `src` completely inside `target_w x target_h` without ever cropping edges or text.
+/// If aspect ratios match closely, scale directly; otherwise center over a subtly darkened
+/// blurred backdrop of the same image.
+fn adapt_cover_fit_inside(
+    src: &Path,
+    dst: &Path,
+    target_w: u32,
+    target_h: u32,
+) -> Result<()> {
+    let (src_w, src_h) = image_dimensions(src).unwrap_or((target_w, target_h));
+    let src_ratio = src_w as f64 / src_h.max(1) as f64;
+    let dst_ratio = target_w as f64 / target_h.max(1) as f64;
+    let close_ratio = (src_ratio - dst_ratio).abs() / dst_ratio < 0.03;
+
+    if close_ratio {
+        let filter = format!(
+            "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=lanczos,\
+             pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black"
+        );
+        run_cover_filter(src, dst, &filter, false)
+    } else {
+        let filter = format!(
+            "[0]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,\
+             crop={target_w}:{target_h},boxblur=30,eq=brightness=-0.16[bg];\
+             [0]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=lanczos[fg];\
+             [bg][fg]overlay=(W-w)/2:(H-h)/2"
+        );
+        run_cover_filter(src, dst, &filter, true)
+    }
 }
 
 fn find_existing_root_cover(project_dir: &Path) -> Option<PathBuf> {
