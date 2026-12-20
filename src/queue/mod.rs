@@ -677,15 +677,13 @@ impl QueueState {
         false
     }
 
-    /// Move a queued/paused task back to the candidate pool.
+    /// Move a non-completed queued, active, blocked, paused, or failed task back to the
+    /// candidate pool.
     pub fn move_to_draft(&mut self, id: &str) -> bool {
         let Some(task) = self.get_mut(id) else {
             return false;
         };
-        if matches!(
-            task.stage,
-            TaskStage::Queued | TaskStage::Paused | TaskStage::Failed
-        ) {
+        if !matches!(task.stage, TaskStage::Draft | TaskStage::Completed) {
             task.stage = TaskStage::Draft;
             task.blocked = None;
             task.last_error = None;
@@ -1116,5 +1114,32 @@ mod tests {
         // Patch with null resets to None (follow Task Studio default)
         assert!(state.apply_patch(&task.id, &serde_json::json!({ "agent": null })));
         assert_eq!(state.get(&task.id).unwrap().agent, None);
+    }
+
+    #[test]
+    fn move_to_draft_accepts_active_and_blocked_tasks_but_not_completed() {
+        let mut state = QueueState::default();
+        let task = state.add_proposal(TaskProposal {
+            title: "运行中移出队列测试".into(),
+            ..Default::default()
+        });
+        {
+            let entry = state.get_mut(&task.id).unwrap();
+            entry.stage = TaskStage::Producing;
+            entry.progress = 35;
+            entry.status_text = "制作中".into();
+        }
+        assert!(state.move_to_draft(&task.id));
+        let entry = state.get(&task.id).unwrap();
+        assert_eq!(entry.stage, TaskStage::Draft);
+        assert_eq!(entry.progress, 0);
+        assert!(entry.status_text.is_empty());
+
+        state.get_mut(&task.id).unwrap().stage = TaskStage::Blocked;
+        assert!(state.move_to_draft(&task.id));
+        assert_eq!(state.get(&task.id).unwrap().stage, TaskStage::Draft);
+
+        state.get_mut(&task.id).unwrap().stage = TaskStage::Completed;
+        assert!(!state.move_to_draft(&task.id));
     }
 }

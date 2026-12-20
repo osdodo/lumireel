@@ -1598,6 +1598,15 @@ impl QueuePanel {
         cx.notify();
     }
 
+    fn move_task_to_draft(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_task_resources(id, window, cx);
+        if self.state.move_to_draft(id) {
+            self.save_state();
+            self.dispatch_next(window, cx);
+            cx.notify();
+        }
+    }
+
     fn confirm_delete_task(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(task) = self.state.get(&id).cloned() else {
             return;
@@ -4124,27 +4133,18 @@ impl QueuePanel {
                                         })),
                                 )
                             })
-                            .when(
-                                matches!(
-                                    task.stage,
-                                    TaskStage::Queued | TaskStage::Paused | TaskStage::Failed
-                                ),
-                                |el| {
-                                    el.child(
-                                        Button::new(("q-back", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(Lucide::ArrowLeft)
-                                            .tooltip(t!("studio.move_to_candidates").to_string())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.state.move_to_draft(&id_back) {
-                                                    this.save_state();
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                },
-                            )
+                            .when(!is_done, |el| {
+                                el.child(
+                                    Button::new(("q-back", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(Lucide::ArrowLeft)
+                                        .tooltip(t!("studio.move_to_candidates").to_string())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.move_task_to_draft(&id_back, window, cx);
+                                        })),
+                                )
+                            })
                             .when(matches!(task.stage, TaskStage::Completed | TaskStage::Failed), |el| {
                                 el.child(
                                     Button::new(("q-remake", idx))
@@ -4157,18 +4157,16 @@ impl QueuePanel {
                                         })),
                                 )
                             })
-                            .when(!task.stage.is_active(), |el| {
-                                el.child(
-                                    Button::new(("q-del", idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(Lucide::Trash)
-                                        .tooltip(t!("settings.delete").to_string())
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.confirm_delete_task(id_del.clone(), window, cx);
-                                        })),
-                                )
-                            }),
+                            .child(
+                                Button::new(("q-del", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Lucide::Trash)
+                                    .tooltip(t!("settings.delete").to_string())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_delete_task(id_del.clone(), window, cx);
+                                    })),
+                            ),
                     ),
             )
             // Progress bar + live status text
