@@ -39,6 +39,9 @@ pub enum SessionHistoryEvent {
     StartWithHandoff(Session, String),
     /// Return to the live terminal view.
     Close,
+    /// About to open a modal dialog; host should hide any native views (such as the preview
+    /// WebView) that would otherwise cover the dialog.
+    DialogOpening,
 }
 
 impl EventEmitter<SessionHistoryEvent> for SessionHistoryView {}
@@ -214,6 +217,7 @@ impl SessionHistoryView {
         let title = t!("history.delete_title").to_string();
         let body = t!("history.delete_body", title = session.title).to_string();
         let confirm = t!("settings.delete").to_string();
+        cx.emit(SessionHistoryEvent::DialogOpening);
         window.open_dialog(cx, move |dialog, _, cx| {
             let weak = weak.clone();
             let session = session.clone();
@@ -256,6 +260,7 @@ impl SessionHistoryView {
         let title = t!("history.delete_many_title", count = count).to_string();
         let body = t!("history.delete_many_body", count = count).to_string();
         let confirm = t!("settings.delete").to_string();
+        cx.emit(SessionHistoryEvent::DialogOpening);
         window.open_dialog(cx, move |dialog, _, cx| {
             let weak = weak.clone();
             let targets = targets.clone();

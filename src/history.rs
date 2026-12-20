@@ -9,7 +9,7 @@
 //! their sessions live in.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -19,8 +19,9 @@ use std::{
 use rust_i18n::t;
 use serde_json::Value;
 
-/// The head zone: the first 64 KB, where the records that name the session are.
-const HEAD_BYTES: u64 = 64 * 1024;
+/// The head zone: large enough to get past Codex's ~110 KB session preamble (tool schemas,
+/// developer instructions, world state, and injected AGENTS.md) to the first real user turn.
+const HEAD_BYTES: u64 = 256 * 1024;
 /// The tail zone: the newest turns, which is where the preview comes from.
 const TAIL_BYTES: u64 = 128 * 1024;
 /// How many characters a title keeps.
@@ -401,6 +402,9 @@ fn turn_of(agent: SessionAgent, line: &str) -> Option<(String, String)> {
                 return None;
             }
             let text = payload.get("content").and_then(texts)?;
+            if role == "user" && is_codex_injected_user_message(&text) {
+                return None;
+            }
             Some((role.to_string(), text))
         }
         SessionAgent::OpenCode | SessionAgent::Agy => None,
@@ -502,6 +506,7 @@ fn codex(roots: &Roots, project: &Path) -> Vec<Session> {
     /// Enough for the dated tree with room to spare.
     const DEPTH: usize = 4;
 
+    let titles = codex_titles(roots);
     let mut sessions = Vec::new();
     let mut dirs = vec![(roots.codex.clone(), 0_usize)];
     while let Some((dir, depth)) = dirs.pop() {
@@ -531,12 +536,16 @@ fn codex(roots: &Roots, project: &Path) -> Vec<Session> {
             if !under(&cwd, project) {
                 continue;
             }
-            let Some(fold) = fold(&path, SessionAgent::Codex) else {
+            let Some(mut fold) = fold(&path, SessionAgent::Codex) else {
                 continue;
             };
+            let session_id = fold.id.clone().unwrap_or(id);
+            if let Some(indexed_title) = titles.get(&session_id) {
+                fold.title = Some(indexed_title.clone());
+            }
             sessions.push(session(
                 SessionAgent::Codex,
-                fold.id.clone().unwrap_or(id),
+                session_id,
                 path,
                 cwd,
                 fold,
@@ -545,6 +554,60 @@ fn codex(roots: &Roots, project: &Path) -> Vec<Session> {
         }
     }
     sessions
+}
+
+/// Session titles recorded by Codex in `~/.codex/session_index.jsonl` (`id` -> `thread_name`).
+/// Later lines override earlier ones when a thread is renamed.
+fn codex_titles(roots: &Roots) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    let Some(path) = roots
+        .codex
+        .parent()
+        .map(|dir| dir.join("session_index.jsonl"))
+    else {
+        return titles;
+    };
+    let Ok(file) = File::open(path) else {
+        return titles;
+    };
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(name) = value
+            .get("thread_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        titles.insert(id.to_string(), one_line(name, TITLE_CHARS));
+    }
+    titles
+}
+
+/// Boilerplate context blocks Codex injects as `role: "user"` ahead of the human's actual prompt.
+fn is_codex_injected_user_message(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("# AGENTS.md instructions for ")
+        || trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<INSTRUCTIONS>")
+        || trimmed.starts_with("<user_instructions>")
+        || trimmed.starts_with("<permissions instructions>")
+        || trimmed.starts_with("<collaboration_mode>")
+        || trimmed.starts_with("<turn_aborted>")
 }
 
 /// A Codex rollout's first line: the session's own id and the directory it ran in.
@@ -1026,7 +1089,10 @@ fn consume(
                 .get("role")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let text = payload.get("content").and_then(texts);
+            let text = payload
+                .get("content")
+                .and_then(texts)
+                .filter(|t| role != "user" || !is_codex_injected_user_message(t));
             (role, text)
         }
         SessionAgent::OpenCode | SessionAgent::Agy => return,
@@ -1264,6 +1330,126 @@ mod tests {
         assert_eq!(session.title, "Ship it");
         assert_eq!(session.preview, "Shipped.");
         assert_eq!(resume_command("codex", session), "codex resume 01a1");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_skips_injected_preamble_and_prefers_session_index_title() {
+        let home = home("codex-preamble");
+        let project = Path::new("/Users/ada/code/reel");
+
+        // 1) Large preamble (> 64 KB) + injected AGENTS.md / environment_context user records
+        //    without a session_index entry falls back to the first real user prompt.
+        let path_a = home
+            .join(".codex/sessions/2026/12/20")
+            .join("rollout-2026-12-20T16-49-37-01a2.jsonl");
+        let big_dev = "x".repeat(90_000);
+        let big_tail = "y".repeat(220_000);
+        write(
+            &path_a,
+            &[
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": { "id": "01a2", "cwd": "/Users/ada/code/reel" }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": big_dev}]
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /Users/ada/code/reel\n..."}]
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "<environment_context>\n  <cwd>/Users/ada/code/reel</cwd>\n</environment_context>"}]
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "做一条270米水下遇难纪录片"}]
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "output": big_tail
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "已完成分镜与旁白。"}]
+                    }
+                })
+                .to_string(),
+            ],
+        );
+
+        // 2) A session present in `~/.codex/session_index.jsonl` uses its latest `thread_name`.
+        let path_b = home
+            .join(".codex/sessions/2026/12/20")
+            .join("rollout-2026-12-20T17-03-16-01a3.jsonl");
+        write(
+            &path_b,
+            &[
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": { "id": "01a3", "cwd": "/Users/ada/code/reel" }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "请阅读 .reel/task.md"}]
+                    }
+                })
+                .to_string(),
+            ],
+        );
+        write(
+            &home.join(".codex/session_index.jsonl"),
+            &[
+                serde_json::json!({ "id": "01a3", "thread_name": "旧标题" }).to_string(),
+                serde_json::json!({ "id": "01a3", "thread_name": "制作红色视觉科普视频" }).to_string(),
+            ],
+        );
+
+        let sessions = list_in(&Roots::from_home(&home), project);
+        assert_eq!(sessions.len(), 2);
+        let s_a = sessions.iter().find(|s| s.id == "01a2").unwrap();
+        assert_eq!(s_a.title, "做一条270米水下遇难纪录片");
+        assert_eq!(s_a.preview, "已完成分镜与旁白。");
+        assert_eq!(s_a.messages, 2);
+
+        let s_b = sessions.iter().find(|s| s.id == "01a3").unwrap();
+        assert_eq!(s_b.title, "制作红色视觉科普视频");
 
         let _ = fs::remove_dir_all(&home);
     }

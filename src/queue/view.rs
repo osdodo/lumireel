@@ -168,6 +168,7 @@ impl QueuePanel {
                     this.focus_terminal(window, cx);
                     cx.notify();
                 }
+                SessionHistoryEvent::DialogOpening => {}
             },
         )
         .detach();

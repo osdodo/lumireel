@@ -119,6 +119,8 @@ pub struct PreviewPanel {
     watch_task: Option<Task<()>>,
     /// The canvas has the stage's place: the native views stay hidden whatever closes.
     suppressed: bool,
+    /// A GPUI modal dialog is currently open: keep native WebViews hidden until it closes.
+    dialog_hidden: bool,
 }
 
 impl PreviewPanel {
@@ -292,6 +294,7 @@ impl PreviewPanel {
             watcher: None,
             watch_task: None,
             suppressed: false,
+            dialog_hidden: false,
         }
     }
 
@@ -487,6 +490,7 @@ impl PreviewPanel {
     /// The stage is a native view drawn above GPUI, so it would cover a dialog: hide it until the
     /// dialog is gone, however it closes.
     pub fn hide_while_dialog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog_hidden = true;
         self.hide_webview(cx);
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -498,7 +502,10 @@ impl PreviewPanel {
                     .update(cx, |_, window, cx| window.has_active_dialog(cx))
                     .unwrap_or(false);
                 if !open {
-                    let _ = this.update(cx, |this, cx| this.show_webview(cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.dialog_hidden = false;
+                        this.show_webview(cx);
+                    });
                     break;
                 }
             }
@@ -889,7 +896,7 @@ impl PreviewPanel {
     }
 
     pub fn show_webview(&mut self, cx: &mut Context<Self>) {
-        if self.suppressed {
+        if self.suppressed || self.dialog_hidden {
             return;
         }
         if self.media.is_some() {
@@ -1677,7 +1684,16 @@ fn image_format(path: &std::path::Path) -> Option<ImageFormat> {
 }
 
 impl Render for PreviewPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dialog_open = window.has_active_dialog(cx);
+        if dialog_open != self.dialog_hidden {
+            self.dialog_hidden = dialog_open;
+            if dialog_open {
+                self.hide_webview(cx);
+            } else {
+                self.show_webview(cx);
+            }
+        }
         let play_icon = if self.playing {
             IconName::Pause
         } else {

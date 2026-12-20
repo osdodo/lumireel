@@ -26,7 +26,7 @@ use gpui_kit::{assets::IconName as AssetIconName, *};
 use rand::RngCore;
 
 use lumireel::{
-    agent::AgentPanel,
+    agent::{AgentDialogOpening, AgentPanel},
     capture::CaptureView,
     config::Config,
     i18n,
@@ -90,6 +90,15 @@ impl LumiReel {
         let collapsed_groups = config.collapsed_groups.iter().cloned().collect();
         let preview = cx.new(|cx| PreviewPanel::new(window, cx, server.clone()));
         let agent = cx.new(|_| AgentPanel::new(server.clone(), config.agent_command.clone()));
+        cx.subscribe_in(
+            &agent,
+            window,
+            |this, _, _: &AgentDialogOpening, window, cx| {
+                this.preview
+                    .update(cx, |preview, cx| preview.hide_while_dialog_open(window, cx));
+            },
+        )
+        .detach();
         let capture = cx.new(|cx| CaptureView::new(window, cx));
         let canvas = cx.new(|_| CanvasPanel::new(config.services.clone()));
         let studio = cx.new(|cx| {

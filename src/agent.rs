@@ -26,6 +26,12 @@ use crate::{
 
 pub const PRESETS: &[&str] = &["pi", "claude", "codex", "opencode", "agy", "$SHELL"];
 
+/// Emitted right before the agent panel (or its history overlay) opens a modal dialog so the
+/// main window can hide native views (like the preview WebView) that sit above GPUI.
+pub struct AgentDialogOpening;
+
+impl EventEmitter<AgentDialogOpening> for AgentPanel {}
+
 pub struct AgentPanel {
     server: ServerHandle,
     /// The command a project gets before it has one of its own: the last one picked anywhere.
@@ -94,6 +100,9 @@ impl AgentPanel {
                     this.history_open = false;
                     this.focus_active(window, cx);
                     cx.notify();
+                }
+                SessionHistoryEvent::DialogOpening => {
+                    cx.emit(AgentDialogOpening);
                 }
             },
         )
