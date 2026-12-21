@@ -417,14 +417,22 @@ impl CanvasPanel {
             _ => t!("canvas.delete_many", count = ids.len()).to_string(),
         };
         let weak = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let (weak, ids) = (weak.clone(), ids.clone());
-            alert
+            dialog
                 .title(title.clone())
-                .description(t!("canvas.delete_body").to_string())
-                .show_cancel(true)
-                .cancel_text(t!("common.cancel").to_string())
-                .ok_text(t!("canvas.delete").to_string())
+                .w(px(420.))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t!("canvas.delete_body").to_string()),
+                )
+                .footer(crate::ui::dialog_footer(
+                    Button::new("canvas-delete")
+                        .danger()
+                        .label(t!("canvas.delete").to_string()),
+                ))
                 .on_ok(move |_, window, cx| {
                     if let Some(this) = weak.upgrade() {
                         this.update(cx, |this, cx| {

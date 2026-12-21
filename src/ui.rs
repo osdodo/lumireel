@@ -1,11 +1,10 @@
 use gpui_kit::component::{
     ActiveTheme as _, StyledExt as _,
     button::Button,
-    dialog::{DialogAction, DialogClose, DialogFooter},
+    dialog::{DialogAction, DialogFooter},
     h_flex,
 };
 use gpui_kit::*;
-use rust_i18n::t;
 
 /// The 36px strip every panel starts with: a quiet label on the left, actions on the right.
 pub fn panel_header(title: impl Into<SharedString>, cx: &App) -> Div {
@@ -28,9 +27,9 @@ pub fn panel_header(title: impl Into<SharedString>, cx: &App) -> Div {
         )
 }
 
-/// Cancel and `confirm`: a plain `Dialog` draws no buttons of its own. `confirm` runs the dialog's `on_ok`.
+/// Footer with `confirm`: a plain `Dialog` draws no buttons of its own, and closes via `×`, Esc,
+/// or the backdrop. `confirm` runs the dialog's `on_ok`.
 pub fn dialog_footer(confirm: Button) -> DialogFooter {
-    DialogFooter::new()
-        .child(DialogClose::new().trigger(|button| button.label(t!("common.cancel").to_string())))
-        .child(DialogAction::new().child(confirm))
+    // Wrap `DialogAction` so its `size_full()` shrinks to the button and aligns right.
+    DialogFooter::new().child(div().flex_none().child(DialogAction::new().child(confirm)))
 }

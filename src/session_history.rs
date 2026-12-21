@@ -400,7 +400,7 @@ impl SessionHistoryView {
                                 .child(
                                     Button::new(("hist-resume", idx))
                                         .xsmall()
-                                        .primary()
+                                        .outline()
                                         .icon(Lucide::Play)
                                         .label(t!("history.resume").to_string())
                                         .on_click(cx.listener(move |_, _, _, cx| {

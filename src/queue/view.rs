@@ -879,9 +879,10 @@ impl QueuePanel {
         };
         let server = self.server.clone();
         let render_server = server.clone();
+        let render_project = project_name.clone();
         let (done_tx, done_rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = done_tx.send(render_server.render(&project_name, &options));
+            let _ = done_tx.send(render_server.render(&render_project, &options));
         });
         let task_id = task.id.clone();
         let task_id_key = task_id.clone();
@@ -893,7 +894,7 @@ impl QueuePanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                let progress = server.render_progress();
+                let progress = server.render_progress(&project_name);
                 let alive = this.update(cx, |this, cx| {
                     if let Some(entry) = this.state.get_mut(&task_id)
                         && entry.stage == TaskStage::Exporting
@@ -3428,14 +3429,13 @@ impl QueuePanel {
                     .child(
                         Button::new("toggle-queue-run")
                             .xsmall()
+                            .ghost()
                             .map(|btn| {
                                 if self.state.running {
-                                    btn.outline()
-                                        .icon(Lucide::Pause)
+                                    btn.icon(Lucide::Pause)
                                         .label(t!("studio.pause_queue").to_string())
                                 } else {
-                                    btn.primary()
-                                        .icon(Lucide::Play)
+                                    btn.icon(Lucide::Play)
                                         .label(t!("studio.start_queue").to_string())
                                 }
                             })

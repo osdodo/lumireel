@@ -1146,13 +1146,6 @@ impl Render for ServiceEditor {
                     .border_t_1()
                     .border_color(theme.border)
                     .child(
-                        Button::new("service-cancel")
-                            .small()
-                            .outline()
-                            .label(t!("common.cancel").to_string())
-                            .on_click(cx.listener(|this, _, _, cx| this.close(false, cx))),
-                    )
-                    .child(
                         Button::new("service-save")
                             .small()
                             .primary()

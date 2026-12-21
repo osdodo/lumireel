@@ -32,7 +32,6 @@ use crate::{
 };
 
 enum Export {
-    Idle,
     /// `progress` is frames written / expected, once the render has planned them.
     Running {
         fps: f64,
@@ -77,8 +76,9 @@ pub struct PreviewPanel {
     project_dir: Option<PathBuf>,
     /// The export dialog opens with what was used last.
     last_export: ExportSettings,
-    export: Export,
-    _export_task: Option<Task<()>>,
+    /// Export state keyed by project name so switching projects does not leak progress or banners.
+    exports: HashMap<String, Export>,
+    export_tasks: HashMap<String, Task<()>>,
     server: ServerHandle,
     window_handle: AnyWindowHandle,
 
@@ -266,8 +266,8 @@ impl PreviewPanel {
             project: None,
             project_dir: None,
             last_export: ExportSettings::default(),
-            export: Export::Idle,
-            _export_task: None,
+            exports: HashMap::new(),
+            export_tasks: HashMap::new(),
             server,
             window_handle: window.window_handle(),
             duration: 0.0,
@@ -307,10 +307,6 @@ impl PreviewPanel {
         self.loaded = true;
         self.project = Some(project.name.clone());
         self.project_dir = Some(project.path.clone());
-        // A finished export's banner belongs to the project it came from.
-        if !matches!(self.export, Export::Running { .. }) {
-            self.export = Export::Idle;
-        }
         self.duration = 0.0;
         self.current_t = 0.0;
         self.playing = false;
@@ -363,27 +359,43 @@ impl PreviewPanel {
         cx.notify();
     }
 
-    /// Render the project on stage to MP4 off the UI thread, polling the server for progress.
-    fn start_export(&mut self, options: RenderOptions, cx: &mut Context<Self>) {
-        let Some(project) = self.project.clone() else {
-            return;
-        };
-        if matches!(self.export, Export::Running { .. }) {
+    /// Drop any remembered export state for a project that was removed.
+    pub fn forget_project(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.export_tasks.remove(name);
+        if self.exports.remove(name).is_some() {
+            cx.notify();
+        }
+    }
+
+    fn current_export(&self) -> Option<&Export> {
+        self.project
+            .as_deref()
+            .and_then(|project| self.exports.get(project))
+    }
+
+    /// Render `project` to MP4 off the UI thread, polling the server for progress.
+    fn start_export(&mut self, project: String, options: RenderOptions, cx: &mut Context<Self>) {
+        if matches!(self.exports.get(&project), Some(Export::Running { .. })) {
             return;
         }
         self.pause(cx);
-        self.export = Export::Running {
-            fps: options.fps,
-            progress: None,
-        };
+        self.exports.insert(
+            project.clone(),
+            Export::Running {
+                fps: options.fps,
+                progress: None,
+            },
+        );
         let server = self.server.clone();
         let (done_tx, done_rx) = flume::bounded(1);
         let render_server = server.clone();
+        let render_project = project.clone();
         // Blocking HTTP for the length of the render: its own thread, not an executor worker.
         std::thread::spawn(move || {
-            let _ = done_tx.send(render_server.render(&project, &options));
+            let _ = done_tx.send(render_server.render(&render_project, &options));
         });
-        self._export_task = Some(cx.spawn(async move |this, cx| {
+        let task_project = project.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = loop {
                 if let Ok(result) = done_rx.try_recv() {
                     break result;
@@ -391,13 +403,17 @@ impl PreviewPanel {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(250))
                     .await;
-                let progress = server.render_progress();
+                let progress = server.render_progress(&task_project);
                 let alive = this.update(cx, |this, cx| {
-                    if let Export::Running { progress: p, .. } = &mut this.export
+                    if let Some(Export::Running { progress: p, .. }) =
+                        this.exports.get_mut(&task_project)
                         && progress.is_some()
+                        && *p != progress
                     {
                         *p = progress;
-                        cx.notify();
+                        if this.project.as_deref() == Some(task_project.as_str()) {
+                            cx.notify();
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -405,18 +421,23 @@ impl PreviewPanel {
                 }
             };
             let _ = this.update(cx, |this, cx| {
-                this.export = match result {
+                this.export_tasks.remove(&task_project);
+                let state = match result {
                     Ok(done) => Export::Done(done),
                     Err(error) => Export::Failed(format!("{error:#}")),
                 };
-                cx.notify();
+                this.exports.insert(task_project.clone(), state);
+                if this.project.as_deref() == Some(task_project.as_str()) {
+                    cx.notify();
+                }
             });
-        }));
+        });
+        self.export_tasks.insert(project, task);
         cx.notify();
     }
 
     fn export_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Export::Running { fps, progress } = &self.export {
+        if let Some(Export::Running { fps, progress }) = self.current_export() {
             let label = match progress {
                 Some((written, expected)) if *expected > 0 => t!(
                     "preview.exporting_percent",
@@ -433,10 +454,11 @@ impl PreviewPanel {
                 .into_any_element();
         }
         Button::new("export")
+            .ghost()
             .xsmall()
-            .primary()
             .icon(gpui_kit::assets::IconName::Download)
-            .label(t!("common.export").to_string())
+            .tooltip(t!("common.export").to_string())
+            .tooltip_placement(gpui_kit::component::Placement::Left)
             .disabled(!self.loaded)
             .on_click(cx.listener(|this, _, window, cx| this.open_export_dialog(window, cx)))
             .into_any_element()
@@ -447,6 +469,9 @@ impl PreviewPanel {
         else {
             return;
         };
+        if matches!(self.exports.get(&project), Some(Export::Running { .. })) {
+            return;
+        }
         self.pause(cx);
         self.hide_while_dialog_open(window, cx);
         let film = (self.width, self.height, self.duration);
@@ -462,6 +487,7 @@ impl PreviewPanel {
             }
             let form = form.clone();
             let preview = preview.clone();
+            let project = project.clone();
             dialog
                 .title(t!("preview.export_dialog_title").to_string())
                 .w(px(560.))
@@ -477,9 +503,10 @@ impl PreviewPanel {
                         return false;
                     };
                     if let Some(preview) = preview.upgrade() {
+                        let project = project.clone();
                         preview.update(cx, |preview, cx| {
                             preview.last_export = settings;
-                            preview.start_export(options, cx);
+                            preview.start_export(project, options, cx);
                         });
                     }
                     true
@@ -515,7 +542,7 @@ impl PreviewPanel {
 
     /// What the last export left behind: the file, its problems, or why it failed.
     fn export_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (color, text, file) = match &self.export {
+        let (color, text, file) = match self.current_export()? {
             Export::Done(done) => {
                 let name = done
                     .file
@@ -546,7 +573,7 @@ impl PreviewPanel {
                 t!("preview.export_failed", error = error.clone()).to_string(),
                 None,
             ),
-            _ => return None,
+            Export::Running { .. } => return None,
         };
         Some(
             h_flex()
@@ -589,8 +616,15 @@ impl PreviewPanel {
                         .ghost()
                         .icon(IconName::Close)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.export = Export::Idle;
-                            cx.notify();
+                            if let Some(project) = this.project.as_deref()
+                                && !matches!(
+                                    this.exports.get(project),
+                                    Some(Export::Running { .. })
+                                )
+                            {
+                                this.exports.remove(project);
+                                cx.notify();
+                            }
                         })),
                 )
                 .into_any_element(),
@@ -1703,15 +1737,6 @@ impl Render for PreviewPanel {
 
         let export_button = self.export_button(cx);
         let export_banner = self.export_banner(cx);
-        let info = self.loaded.then(|| {
-            t!(
-                "preview.info",
-                width = self.width,
-                height = self.height,
-                shots = self.shots.len()
-            )
-            .to_string()
-        });
         let range_times = self.range_mode.then(|| {
             let (start, end) = match self.range.read(cx).value() {
                 SliderValue::Range(start, end) => (start, end),
@@ -1737,21 +1762,7 @@ impl Render for PreviewPanel {
             .size_full()
             .bg(cx.theme().background)
             .child(
-                crate::ui::panel_header(t!("preview.title").to_string(), cx).child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .when_some(info, |this, info| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .child(info),
-                            )
-                        })
-                        .child(export_button),
-                ),
+                crate::ui::panel_header(t!("preview.title").to_string(), cx).child(export_button),
             )
             .children(export_banner)
             .child(div().flex_1().min_h_0().bg(gpui_kit::black()).child(stage))

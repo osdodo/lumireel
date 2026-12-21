@@ -870,6 +870,10 @@ impl LumiReel {
             cx.notify();
             return;
         }
+        if let Some(name) = path.file_name().map(|name| name.to_string_lossy().to_string()) {
+            self.preview
+                .update(cx, |preview, cx| preview.forget_project(&name, cx));
+        }
         self.error = None;
         let was_selected = self.selected.as_deref() == Some(path);
         self.refresh_projects();

@@ -190,13 +190,15 @@ impl ServerHandle {
             .contains_key(&id)
     }
 
-    /// Frames written and frames expected by the render in flight, once it has planned them.
-    pub fn render_progress(&self) -> Option<(usize, usize)> {
+    /// Frames written and frames expected by `project`'s render in flight, once it has planned them.
+    pub fn render_progress(&self, project: &str) -> Option<(usize, usize)> {
         let control = self.control.lock().expect("server control lock");
         control
             .jobs
             .values()
-            .find(|job| matches!(job.kind, JobKind::Render) && job.expected > 0)
+            .find(|job| {
+                matches!(job.kind, JobKind::Render) && job.project == project && job.expected > 0
+            })
             .map(|job| (job.written, job.expected))
     }
 
@@ -224,6 +226,7 @@ impl ServerHandle {
 type DoneSender = mpsc::Sender<Result<JobDone>>;
 
 struct Job {
+    project: String,
     project_dir: PathBuf,
     kind: JobKind,
     done_tx: DoneSender,
@@ -474,6 +477,7 @@ fn start_look(
         control.jobs.insert(
             id,
             Job {
+                project: look.project.clone(),
                 project_dir,
                 kind: JobKind::Peek(spec.clone()),
                 done_tx: tx,
@@ -640,6 +644,7 @@ fn start_render(
         control.jobs.insert(
             id,
             Job {
+                project: render.project.clone(),
                 project_dir,
                 kind: JobKind::Render,
                 done_tx: tx,
@@ -2087,5 +2092,54 @@ mod tests {
         assert!(out.contains("window.__LUMIREEL_TOKEN__"));
         assert!(out.contains("window.__LUMIREEL_STRINGS__"));
         assert!(out.find("host.js").unwrap() < out.find("app.js").unwrap());
+    }
+
+    #[test]
+    fn render_progress_is_scoped_to_the_requested_project() {
+        let control = Arc::new(Mutex::new(Control::default()));
+        let handle = ServerHandle {
+            port: 0,
+            token: String::new(),
+            base_url: String::new(),
+            control: control.clone(),
+        };
+        let make_job = |project: &str, kind: JobKind, written: usize, expected: usize| {
+            let (tx, _rx) = mpsc::channel();
+            Job {
+                project: project.to_string(),
+                project_dir: PathBuf::from(project),
+                kind,
+                done_tx: tx,
+                width: 0,
+                height: 0,
+                times: Vec::new(),
+                passes: 1,
+                expected,
+                frames: HashMap::new(),
+                problems: Vec::new(),
+                ffmpeg: None,
+                written,
+                render_out: PathBuf::new(),
+                fps: 30.0,
+                aspect: None,
+                crop: false,
+            }
+        };
+        {
+            let mut guard = control.lock().unwrap();
+            guard
+                .jobs
+                .insert(1, make_job("alpha", JobKind::Render, 7, 100));
+            guard
+                .jobs
+                .insert(2, make_job("beta", JobKind::Render, 0, 0));
+            guard
+                .jobs
+                .insert(3, make_job("gamma", JobKind::Peek(PeekSpec::Cover), 1, 1));
+        }
+        assert_eq!(handle.render_progress("alpha"), Some((7, 100)));
+        assert_eq!(handle.render_progress("beta"), None);
+        assert_eq!(handle.render_progress("gamma"), None);
+        assert_eq!(handle.render_progress("other"), None);
     }
 }
