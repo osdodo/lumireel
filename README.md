@@ -5,7 +5,7 @@
 <h1 align="center">lumireel</h1>
 
 <p align="center">
-  Make videos with a coding agent — every frame is code.
+  与编码智能体一起做视频 —— 每一帧都是代码。
 </p>
 
 <p align="center">
@@ -15,123 +15,116 @@
 </p>
 
 <p align="center">
-  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
+  <b>简体中文</b> · <a href="README.en.md">English</a>
 </p>
 
 ---
 
-lumireel is a native desktop app for producing videos together with an AI coding agent. A video is
-a small, deterministic HTML program; you describe what you want, the agent writes it, and lumireel
-previews and renders it.
+lumireel 是一款原生桌面应用，让你和 AI 编码智能体协作制作视频。一个视频就是一段小而确定的 HTML
+程序：你描述想要的效果，智能体把它写出来，lumireel 负责预览和渲染。
 
 <p align="center">
-  <img src="assets/demo.gif" alt="lumireel demo" width="880">
+  <img src="assets/demo.gif" alt="lumireel 演示" width="880">
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.jpg" alt="lumireel workflow canvas with the agent panel" width="880">
+  <img src="assets/screenshot.jpg" alt="lumireel 工作流画布与 Agent 面板" width="880">
 </p>
 
-## Features
+## 特性
 
-- **Agent-native workflow** — the agent works in a real PTY inside the project folder, with the `reel`
-  CLI on its `PATH` and project instructions (`AGENTS.md` / `CLAUDE.md`) installed for it.
-- **Point at what you mean** — select a time range or drag a box over the preview, and a precise
-  reference is pasted into the agent's prompt.
-- **Session history** — the agent's own past sessions are read from Claude Code, Pi, Codex,
-  OpenCode and Antigravity (`agy`), so a restart or an app quit does not lose the conversation;
-  resume one from the history button in the agent panel.
-- **Deterministic by design** — a video is a pure function of time, so any frame can be inspected,
-  checked and re-rendered exactly.
-- **Live preview** — edits on disk are picked up automatically.
-- **One-command export** — `reel render` writes an MP4 via `ffmpeg`, including the audio mix.
+- **为智能体而生的流程** —— 智能体在项目文件夹内的真实 PTY 中工作，`reel` CLI 已加入它的
+  `PATH`，并且为它准备好了项目说明（`AGENTS.md` / `CLAUDE.md`）。
+- **指着说就行** —— 在预览上框选一段时间或拖出一个区域，一条精确的引用就会被粘贴进智能体的提示词里。
+- **会话历史** —— 应用会从 Claude Code、Pi、Codex、OpenCode 和 Antigravity（`agy`）自身的存储中读取历史会话，所以重启应用或
+  关闭应用都不会丢失对话；在智能体面板的历史记录按钮中即可恢复。
+- **确定性的设计** —— 视频是时间的纯函数，因此任意一帧都可以被检查、校验并精确地重新渲染。
+- **实时预览** —— 磁盘上的改动会被自动拾取。
+- **一条命令导出** —— `reel render` 通过 `ffmpeg` 输出 MP4，包含混音后的音频。
 
-## Task Studio
+## 任务工坊
 
-Ask the agent for video ideas, review the suggestions, and queue the ones you want.
-Choose how many tasks can run at once. If a platform needs you to sign in, Task Studio
-alerts you. You can open the exported MP4 and both cover sizes from each completed task.
-Uploads are saved as drafts for you to review before publishing.
+和智能体聊出选题后，勾选想做的视频，设置并发数并启动队列。遇到需要扫码登录的平台，任务工坊会提醒你。
+任务完成后，可以直接打开 MP4 和两种比例的封面。上传到所选平台的视频只存为草稿，由你确认后发布。
 
 <p align="center">
-  <img src="assets/studio-demo.gif" alt="Task Studio queues three video ideas, runs two tasks in parallel, and saves drafts after a sign-in prompt" width="960">
+  <img src="assets/studio-demo.gif" alt="任务工坊将三个选题加入队列，同时制作两条视频，提示扫码登录后保存多平台草稿" width="960">
 </p>
 
-## How a video works
+## 视频是如何工作的
 
-Each project is a folder containing one HTML page with a single `<canvas>` and a
-`window.reel.paint(t)` function:
+每个项目都是一个文件夹，里面包含一个 HTML 页面，该页面只有一个 `<canvas>` 和一个
+`window.reel.paint(t)` 函数：
 
 ```js
 window.reel.paint = (t) => {
-  // Draw the frame at time t (seconds). The same t must always produce the same picture.
+  // 绘制时间 t（秒）处的帧。相同的 t 必须始终产生相同的画面。
 };
 ```
 
-Because frames depend only on `t`, lumireel can seek, sample and render without playing the video
-in real time.
+因为帧只依赖 `t`，lumireel 无需实时播放即可跳转、采样和渲染。
 
-## Install
+## 安装
 
-On macOS, via [Homebrew](https://brew.sh) (Homebrew 7 and later ask you to trust the tap first):
+macOS 上可通过 [Homebrew](https://brew.sh) 安装（Homebrew 7 及以后需要先信任 tap）：
 
 ```bash
 brew trust osdodo/lumireel
 brew install --cask osdodo/lumireel/lumireel
 ```
 
-Windows (`.exe` installer) and Linux (`.deb` / `.rpm`) builds are attached to each
-[release](https://github.com/osdodo/lumireel/releases).
+Windows（`.exe` 安装包）和 Linux（`.deb` / `.rpm`）的构建产物附在每个
+[Release](https://github.com/osdodo/lumireel/releases) 中。
 
-## Requirements
+## 环境要求
 
-- At least one coding agent CLI installed, e.g. [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
-- [`ffmpeg`](https://ffmpeg.org) on `PATH` — required for rendering and some media processing
+- 至少安装一个编码智能体 CLI，例如 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
+- `PATH` 中有 [`ffmpeg`](https://ffmpeg.org) —— 渲染和部分媒体处理需要它
 
-### Installing `ffmpeg`
+### 安装 `ffmpeg`
 
-| Platform | Command |
+| 平台 | 命令 |
 |---|---|
 | macOS | `brew install ffmpeg` |
-| Windows | `winget install Gyan.FFmpeg` (or `scoop install ffmpeg` / `choco install ffmpeg`) |
+| Windows | `winget install Gyan.FFmpeg`（或 `scoop install ffmpeg` / `choco install ffmpeg`） |
 | Debian / Ubuntu | `sudo apt install ffmpeg` |
 | Fedora | `sudo dnf install ffmpeg` |
 | Arch Linux | `sudo pacman -S ffmpeg` |
 | openSUSE | `sudo zypper install ffmpeg` |
 
-Alternatively, download a static build from [ffmpeg.org/download.html](https://ffmpeg.org/download.html) and put
-the binary on your `PATH`. Verify the install with `ffmpeg -version`.
+也可以从 [ffmpeg.org/download.html](https://ffmpeg.org/download.html) 下载静态构建包，把可执行文件放进
+`PATH`。用 `ffmpeg -version` 验证安装是否成功。
 
-## Usage
+## 使用
 
-1. Launch lumireel and click **New Project**. The project starts from a 3-second template.
-2. In the agent terminal, describe the video you want.
-3. Watch the preview update as the agent edits. Select a range or region to give it precise feedback.
-4. Render the final video with `reel render`.
+1. 启动 lumireel 并点击 **新建项目**。项目会从一个 3 秒的模板开始。
+2. 在智能体终端里描述你想要的视频。
+3. 智能体编辑时，观察预览的更新。选中一段时间或一块区域，给它精确的反馈。
+4. 用 `reel render` 渲染最终视频。
 
-### The `reel` CLI
+### `reel` CLI
 
-`reel` ships with the app and is available inside every agent terminal:
+`reel` 随应用一起分发，在每个智能体终端中都可以使用：
 
-| Command | Description |
+| 命令 | 说明 |
 |---|---|
-| `reel peek` | Contact sheet of the whole video, plus a determinism check |
-| `reel peek 4.5` | A single frame at full size |
-| `reel peek 3-6` | Twelve frames sampled from a time range |
-| `reel render [--fps 30] [-o out.mp4]` | Render the project to MP4 (default `<project>.mp4`) |
+| `reel peek` | 整个视频的拼贴预览图，并附带确定性检查 |
+| `reel peek 4.5` | 以完整尺寸查看单个帧 |
+| `reel peek 3-6` | 从一段时间区间内采样十二帧 |
+| `reel render [--fps 30] [-o out.mp4]` | 将项目渲染为 MP4（默认输出 `<project>.mp4`） |
 
-## Configuration
+## 配置
 
-| Setting | Default |
+| 设置项 | 默认值 |
 |---|---|
-| Project library | `~/Movies/lumireel` on macOS (`~/Videos/lumireel` elsewhere) |
-| Library override | `LUMIREEL_LIBRARY_DIR` environment variable |
-| App settings | `~/Library/Application Support/lumireel/config.json` on macOS, `%APPDATA%\lumireel\config.json` on Windows, `~/.config/lumireel/config.json` on Linux |
-| Interface language | Follows the system language, changeable in Settings (gear icon, top right) |
-| Language override | `LUMIREEL_LOCALE=<code>`, one of `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `es`, `fr`, `de`, `pt-BR`, `ru` |
+| 项目库 | macOS 上为 `~/Movies/lumireel`（其他平台为 `~/Videos/lumireel`） |
+| 项目库覆盖 | 环境变量 `LUMIREEL_LIBRARY_DIR` |
+| 应用设置 | macOS 为 `~/Library/Application Support/lumireel/config.json`，Windows 为 `%APPDATA%\lumireel\config.json`，Linux 为 `~/.config/lumireel/config.json` |
+| 界面语言 | 跟随系统语言，可在设置（右上角齿轮）中修改 |
+| 语言覆盖 | `LUMIREEL_LOCALE=<代码>`，可选 `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `es`, `fr`, `de`, `pt-BR`, `ru` |
 
-The agent command chosen in the UI is remembered between launches.
+在界面中选择的智能体命令会在多次启动之间被记住。
 
-## License
+## 许可证
 
-Released under the [MIT License](LICENSE).
+基于 [MIT 许可证](LICENSE) 发布。
