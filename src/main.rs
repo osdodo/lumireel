@@ -45,6 +45,10 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;
 
+/// Sentinel key stored in `collapsed_groups` when the ungrouped section is folded shut.
+/// Named groups are always trimmed non-empty strings, so `""` never collides with a user group.
+const UNGROUPED_COLLAPSE_KEY: &str = "";
+
 struct LumiReel {
     config: Config,
     projects: Vec<Project>,
@@ -373,10 +377,9 @@ impl LumiReel {
         if let Some(project) = self.projects.iter_mut().find(|p| p.path == path) {
             project.group = group.clone();
         }
-        // A group the user just moved something into should not stay folded.
-        if let Some(group) = &group {
-            self.collapsed_groups.remove(group);
-        }
+        // A section the user just moved something into should not stay folded.
+        let target_key = group.as_deref().unwrap_or(UNGROUPED_COLLAPSE_KEY);
+        self.collapsed_groups.remove(target_key);
         self.remember_collapsed_groups();
         cx.notify();
         true
@@ -438,6 +441,7 @@ impl LumiReel {
             }
         }
         self.collapsed_groups.remove(group);
+        self.collapsed_groups.remove(UNGROUPED_COLLAPSE_KEY);
         self.remember_collapsed_groups();
         self.error = first_error;
         cx.notify();
@@ -747,6 +751,8 @@ impl LumiReel {
                         match library::create_project(&this.config.library_dir, &name, generated) {
                             Ok(project) => {
                                 this.refresh_projects();
+                                this.collapsed_groups.remove(UNGROUPED_COLLAPSE_KEY);
+                                this.remember_collapsed_groups();
                                 this.error = None;
                                 this.select_project(&project, window, cx);
                                 true
@@ -1198,52 +1204,28 @@ impl LumiReel {
             .into_any_element()
     }
 
-    /// A group's header, plus a quiet count. Named groups fold; the ungrouped list does not.
+    /// A group's header, plus a quiet count. Both named groups and the ungrouped section fold.
     fn group_header(
         &self,
         group: Option<&str>,
         count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(name) = group else {
-            return h_flex()
-                .h(px(26.))
-                .px_2()
-                .gap_1()
-                .items_center()
-                .child(
-                    Icon::new(AssetIconName::Folder)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("projects.ungrouped").to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(count.to_string()),
-                )
-                .into_any_element();
+        let key = group.unwrap_or(UNGROUPED_COLLAPSE_KEY);
+        let folded = self.collapsed_groups.contains(key);
+        let weak = cx.entity().downgrade();
+        let click_key = key.to_string();
+        let label = match group {
+            Some(name) => name.to_string(),
+            None => t!("projects.ungrouped").to_string(),
+        };
+        let row_id = match group {
+            Some(name) => format!("group-{name}"),
+            None => "group-ungrouped".to_string(),
         };
 
-        let folded = self.collapsed_groups.contains(name);
-        let weak = cx.entity().downgrade();
-        let menu_weak = weak.clone();
-        let menu_name = name.to_string();
-        let name = name.to_string();
-        let click_name = name.clone();
-        let preview = self.preview.clone();
-        h_flex()
-            .id(format!("group-{name}"))
+        let header = h_flex()
+            .id(row_id)
             .h(px(26.))
             .px_2()
             .gap_1()
@@ -1268,7 +1250,7 @@ impl LumiReel {
                     .text_xs()
                     .font_semibold()
                     .text_color(cx.theme().muted_foreground)
-                    .child(name),
+                    .child(label),
             )
             .child(
                 div()
@@ -1278,10 +1260,19 @@ impl LumiReel {
             )
             .on_click(move |_, _, cx| {
                 if let Some(this) = weak.upgrade() {
-                    let name = click_name.clone();
-                    this.update(cx, |this, cx| this.toggle_group(&name, cx));
+                    let key = click_key.clone();
+                    this.update(cx, |this, cx| this.toggle_group(&key, cx));
                 }
-            })
+            });
+
+        let Some(name) = group else {
+            return header.into_any_element();
+        };
+
+        let menu_weak = cx.entity().downgrade();
+        let menu_name = name.to_string();
+        let preview = self.preview.clone();
+        header
             .context_menu(move |menu, window, cx| {
                 PreviewPanel::hide_under_menu(preview.clone(), window, cx);
                 let rename_weak = menu_weak.clone();
@@ -1322,7 +1313,9 @@ impl LumiReel {
         now: SystemTime,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let folded = group.is_some_and(|name| self.collapsed_groups.contains(name));
+        let folded = self
+            .collapsed_groups
+            .contains(group.unwrap_or(UNGROUPED_COLLAPSE_KEY));
         let count = members.len();
         let mut children = vec![self.group_header(group, count, cx)];
         if !folded {
