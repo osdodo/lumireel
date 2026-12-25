@@ -199,8 +199,10 @@ pub struct VideoTask {
     pub title: String,
     #[serde(default = "default_skill")]
     pub skill: String,
-    /// Optional per-task coding agent override (e.g. `claude`, `agy`, `codex`, `pi`, `opencode`).
-    /// `None` follows Task Studio's currently selected default agent.
+    /// Per-task coding agent (e.g. `claude`, `agy`, `codex`, `pi`, `opencode`).
+    /// While in `Draft`, `None` follows Task Studio's currently selected default agent; once
+    /// enqueued or started, the active agent is pinned onto the task so later planner switches do
+    /// not alter its subsequent stages.
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -268,6 +270,13 @@ fn default_draft() -> TaskStage {
 }
 
 impl VideoTask {
+    pub fn explicit_agent(&self) -> Option<&str> {
+        self.agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn should_upload_draft(&self) -> bool {
         self.auto_upload_draft && !self.publish_platforms.is_empty()
     }
@@ -660,6 +669,68 @@ impl QueueState {
         let before = self.tasks.len();
         self.tasks.retain(|t| t.id != id);
         self.tasks.len() != before
+    }
+
+    /// Resolve the effective coding agent for `id` and pin it onto `task.agent` if unset.
+    ///
+    /// Returns `(agent_command, pinned)` where `pinned` is `true` when `task.agent` was newly
+    /// populated. When `prefer_project_agent` is `true`, an existing `.reel/agent` in the task's
+    /// project directory takes precedence over `fallback_agent`.
+    pub fn pin_agent_for_dir(
+        &mut self,
+        id: &str,
+        project_dir: Option<&Path>,
+        fallback_agent: &str,
+        prefer_project_agent: bool,
+    ) -> (String, bool) {
+        let fallback = fallback_agent.trim();
+        let Some(task) = self.get_mut(id) else {
+            return (fallback.to_string(), false);
+        };
+        if let Some(explicit) = task.explicit_agent() {
+            return (explicit.to_string(), false);
+        }
+        let resolved = prefer_project_agent
+            .then(|| {
+                project_dir
+                    .or(task.project_dir.as_deref())
+                    .and_then(crate::library::saved_agent)
+            })
+            .flatten()
+            .or_else(|| (!fallback.is_empty()).then(|| fallback.to_string()));
+        if let Some(agent) = resolved {
+            task.agent = Some(agent.clone());
+            task.touch();
+            return (agent, true);
+        }
+        (fallback.to_string(), false)
+    }
+
+    /// Pin `fallback_agent` (or the task's existing `.reel/agent`) onto every non-draft,
+    /// non-completed task in the queue that still has no explicit agent. Called right before the
+    /// planner switches its default agent so in-flight and queued tasks keep their original agent.
+    pub fn pin_active_queue_agents(&mut self, fallback_agent: &str) -> usize {
+        let fallback = fallback_agent.trim();
+        let mut pinned = 0;
+        for task in &mut self.tasks {
+            if task.stage.is_draft()
+                || task.stage == TaskStage::Completed
+                || task.explicit_agent().is_some()
+            {
+                continue;
+            }
+            let resolved = task
+                .project_dir
+                .as_deref()
+                .and_then(crate::library::saved_agent)
+                .or_else(|| (!fallback.is_empty()).then(|| fallback.to_string()));
+            if let Some(agent) = resolved {
+                task.agent = Some(agent);
+                task.touch();
+                pinned += 1;
+            }
+        }
+        pinned
     }
 
     /// Move a candidate into the work queue.
@@ -1141,5 +1212,72 @@ mod tests {
 
         state.get_mut(&task.id).unwrap().stage = TaskStage::Completed;
         assert!(!state.move_to_draft(&task.id));
+    }
+
+    #[test]
+    fn pinning_agent_keeps_queued_and_active_tasks_on_original_agent_when_planner_switches() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumireel-queue-pin-agent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let saved_proj = crate::library::create_project(&dir, "saved-proj", false).unwrap();
+        crate::library::save_agent(&saved_proj.path, "claude").unwrap();
+
+        let mut state = QueueState::default();
+        let draft = state.add_proposal(TaskProposal {
+            title: "仍在候选池".into(),
+            ..Default::default()
+        });
+        let producing = state.add_proposal(TaskProposal {
+            title: "正在制作的视频".into(),
+            ..Default::default()
+        });
+        let paused_with_saved = state.add_proposal(TaskProposal {
+            title: "已有项目目录的暂停任务".into(),
+            ..Default::default()
+        });
+        let completed = state.add_proposal(TaskProposal {
+            title: "已完成任务".into(),
+            ..Default::default()
+        });
+
+        state.get_mut(&producing.id).unwrap().stage = TaskStage::Producing;
+        {
+            let entry = state.get_mut(&paused_with_saved.id).unwrap();
+            entry.stage = TaskStage::Paused;
+            entry.project_dir = Some(saved_proj.path.clone());
+        }
+        state.get_mut(&completed.id).unwrap().stage = TaskStage::Completed;
+
+        // Switching planner from `codex` -> `agy` pins all non-draft, non-completed tasks first.
+        let count = state.pin_active_queue_agents("codex");
+        assert_eq!(count, 2);
+        assert_eq!(state.get(&producing.id).unwrap().agent.as_deref(), Some("codex"));
+        assert_eq!(
+            state.get(&paused_with_saved.id).unwrap().agent.as_deref(),
+            Some("claude")
+        );
+        // Draft stays unpinned (follows new default), Completed stays untouched.
+        assert_eq!(state.get(&draft.id).unwrap().agent, None);
+        assert_eq!(state.get(&completed.id).unwrap().agent, None);
+
+        // Next stage (e.g. CoverGenerating) after planner switched to `agy` still resolves `codex`.
+        let (cover_agent, newly_pinned) =
+            state.pin_agent_for_dir(&producing.id, None, "agy", true);
+        assert_eq!(cover_agent, "codex");
+        assert!(!newly_pinned);
+
+        // Enqueuing a Draft task under `agy` pins `agy`, even if it previously had a project dir
+        // whose `.reel/agent` was `claude` and the user explicitly reset `agent` to `None`.
+        state.get_mut(&draft.id).unwrap().project_dir = Some(saved_proj.path.clone());
+        let (draft_agent, draft_pinned) =
+            state.pin_agent_for_dir(&draft.id, None, "agy", false);
+        assert_eq!(draft_agent, "agy");
+        assert!(draft_pinned);
+        assert_eq!(state.get(&draft.id).unwrap().agent.as_deref(), Some("agy"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

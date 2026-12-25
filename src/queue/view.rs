@@ -77,9 +77,10 @@ enum RightTab {
     Queue,
 }
 
-/// Active worker terminal owned by a task during `Producing` or `Uploading`.
+/// Active worker terminal owned by a task during `Producing`, `CoverGenerating`, or `Uploading`.
 struct WorkerSession {
     view: Entity<TerminalView>,
+    agent_command: String,
     last_status: Option<AgentStatus>,
     _submit_task: Option<Task<()>>,
 }
@@ -287,6 +288,7 @@ impl QueuePanel {
         if let Some(status) = self.status_for_project(project_dir)
             && self.workers.contains_key(&status.task_id)
         {
+            self.planner_history_open = false;
             self.viewing_worker = Some(status.task_id);
             self.focus_terminal(window, cx);
         }
@@ -404,6 +406,16 @@ impl QueuePanel {
         cx.notify();
     }
 
+    fn update_agent_command(&mut self, command: String) {
+        if self.agent_command == command {
+            return;
+        }
+        if self.state.pin_active_queue_agents(&self.agent_command) > 0 {
+            self.save_state();
+        }
+        self.agent_command = command;
+    }
+
     fn resume_planner_session(
         &mut self,
         session: &history::Session,
@@ -411,7 +423,7 @@ impl QueuePanel {
         cx: &mut Context<Self>,
     ) {
         let base = history::agent_base(&self.agent_command, session.agent);
-        self.agent_command = base.clone();
+        self.update_agent_command(base.clone());
         let command = history::resume_command(&base, session);
         self.start_planner_with(&command, window, cx);
         self.focus_terminal(window, cx);
@@ -433,7 +445,7 @@ impl QueuePanel {
             }
         };
         let base = history::agent_base(&self.agent_command, session.agent);
-        self.agent_command = base.clone();
+        self.update_agent_command(base.clone());
         let _ = std::fs::write(dir.join("handoff.md"), seed);
         let prompt = "请阅读 handoff.md，承接上次策划会话的上下文继续。";
         let (launch_cmd, needs_pty_submit) = worker_launch_command(&base, prompt);
@@ -460,7 +472,7 @@ impl QueuePanel {
         if self.agent_command == command {
             return;
         }
-        self.agent_command = command;
+        self.update_agent_command(command);
         self.start_planner(window, cx);
         self.focus_terminal(window, cx);
     }
@@ -620,7 +632,7 @@ impl QueuePanel {
                     .ok_or_else(|| anyhow!("enqueue requires `ids`"))?;
                 let mut enqueued = Vec::new();
                 for id in ids.iter().filter_map(Value::as_str) {
-                    if self.state.enqueue(id) {
+                    if self.enqueue_one(id) {
                         self.selected_drafts.remove(id);
                         enqueued.push(id.to_string());
                     }
@@ -759,6 +771,10 @@ impl QueuePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if stage != TaskStage::Completed {
+            self.state
+                .pin_agent_for_dir(id, None, &self.agent_command, true);
+        }
         let Some(task) = self.state.get_mut(id) else {
             return;
         };
@@ -1166,14 +1182,18 @@ impl QueuePanel {
         cx: &mut Context<Self>,
     ) {
         self.drop_worker(task_id);
-        let agent_cmd = self
-            .state
-            .get(task_id)
-            .and_then(|t| t.agent.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(self.agent_command.as_str())
-            .to_string();
+        let (agent_cmd, pinned) = self.state.pin_agent_for_dir(
+            task_id,
+            Some(project_dir.as_path()),
+            &self.agent_command,
+            true,
+        );
+        if pinned {
+            self.save_state();
+        }
+        if library::saved_agent(project_dir).as_deref() != Some(agent_cmd.as_str()) {
+            let _ = library::save_agent(project_dir, &agent_cmd);
+        }
         let (launch_cmd, needs_pty_submit) = worker_launch_command(&agent_cmd, instruction);
         let spec = build_term_spec(&self.server, project_dir, &launch_cmd, Some(task_id));
         let session = match TermSession::spawn(spec) {
@@ -1183,7 +1203,7 @@ impl QueuePanel {
                 return;
             }
         };
-        let view = cx.new(|cx| TerminalView::new_for_agent(cx, session, agent_cmd));
+        let view = cx.new(|cx| TerminalView::new_for_agent(cx, session, agent_cmd.clone()));
 
         let id_for_sub = task_id.to_string();
         cx.subscribe_in(
@@ -1216,6 +1236,7 @@ impl QueuePanel {
             task_id.to_string(),
             WorkerSession {
                 view,
+                agent_command: agent_cmd,
                 last_status: None,
                 _submit_task: submit_task,
             },
@@ -1685,8 +1706,22 @@ impl QueuePanel {
         });
     }
 
-    fn enqueue_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn enqueue_one(&mut self, id: &str) -> bool {
+        let was_draft = self
+            .state
+            .get(id)
+            .is_some_and(|t| t.stage.is_draft());
         if self.state.enqueue(id) {
+            self.state
+                .pin_agent_for_dir(id, None, &self.agent_command, !was_draft);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn enqueue_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.enqueue_one(id) {
             self.selected_drafts.remove(id);
             self.save_state();
             self.dispatch_next(window, cx);
@@ -1706,7 +1741,7 @@ impl QueuePanel {
             self.selected_drafts.iter().cloned().collect()
         };
         for id in ids {
-            self.state.enqueue(&id);
+            self.enqueue_one(&id);
         }
         self.selected_drafts.clear();
         self.save_state();
@@ -2980,12 +3015,13 @@ impl QueuePanel {
         };
 
         let header = match &active_worker {
-            Some((task_id, _)) => {
+            Some((task_id, worker)) => {
                 let title = self
                     .state
                     .get(task_id)
                     .map(|t| t.title.clone())
                     .unwrap_or_else(|| task_id.clone());
+                let worker_agent = worker.agent_command.clone();
                 h_flex()
                     .h(px(36.))
                     .flex_none()
@@ -3012,6 +3048,7 @@ impl QueuePanel {
                                         cx.notify();
                                     })),
                             )
+                            .child(Tag::secondary().outline().small().child(worker_agent))
                             .child(
                                 div()
                                     .text_xs()
@@ -4116,6 +4153,7 @@ impl QueuePanel {
                                         .icon(Lucide::MessageSquare)
                                         .label(t!("studio.view_terminal").to_string())
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.planner_history_open = false;
                                             this.viewing_worker = Some(id_term.clone());
                                             this.focus_terminal(window, cx);
                                             cx.notify();
