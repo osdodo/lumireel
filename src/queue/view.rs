@@ -1758,39 +1758,6 @@ impl QueuePanel {
         cx.notify();
     }
 
-    fn toggle_default_platform(&mut self, platform: PublishPlatform, cx: &mut Context<Self>) {
-        if let Some(pos) = self
-            .default_publish_platforms
-            .iter()
-            .position(|p| *p == platform)
-        {
-            self.default_publish_platforms.remove(pos);
-        } else {
-            self.default_publish_platforms.push(platform);
-            self.default_publish_platforms.sort_by_key(|p| {
-                PublishPlatform::ALL
-                    .iter()
-                    .position(|x| x == p)
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        cx.emit(QueuePanelEvent::DefaultPlatformsChanged(
-            self.default_publish_platforms.clone(),
-        ));
-        cx.notify();
-    }
-
-    fn apply_default_platforms_to_drafts(&mut self, cx: &mut Context<Self>) {
-        if self
-            .state
-            .apply_platforms_to_drafts(&self.default_publish_platforms)
-            > 0
-        {
-            self.save_state();
-            cx.notify();
-        }
-    }
-
     fn toggle_task_platform(&mut self, id: &str, platform: PublishPlatform, cx: &mut Context<Self>) {
         if self.state.toggle_task_platform(id, platform) {
             self.save_state();
@@ -3486,13 +3453,11 @@ impl QueuePanel {
             RightTab::Candidates => self.render_candidates_list(cx),
             RightTab::Queue => self.render_queue_list(cx),
         };
-        let platforms_bar = self.render_platforms_bar(draft_count, cx);
 
         v_flex()
             .size_full()
             .bg(theme.background)
             .child(header)
-            .child(platforms_bar)
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
@@ -3505,85 +3470,6 @@ impl QueuePanel {
                 )
             })
             .child(div().flex_1().min_h_0().p_3().overflow_y_scrollbar().child(content))
-            .into_any_element()
-    }
-
-    fn render_platforms_bar(&self, draft_count: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let selected_summary = if self.default_publish_platforms.is_empty() {
-            t!("studio.platforms_none").to_string()
-        } else {
-            self.default_publish_platforms
-                .iter()
-                .map(|p| t!(p.label_key()).to_string())
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
-
-        h_flex()
-            .flex_none()
-            .px_3()
-            .py_1p5()
-            .gap_2()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .bg(theme.sidebar.opacity(0.6))
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        Icon::new(Lucide::Upload)
-                            .xsmall()
-                            .text_color(muted),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(t!("studio.default_platforms").to_string()),
-                    )
-                    .children(PublishPlatform::ALL.into_iter().enumerate().map(|(i, p)| {
-                        let on = self.default_publish_platforms.contains(&p);
-                        let name = t!(p.label_key()).to_string();
-                        platform_pill(("default-plat", i), name, on, theme).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.toggle_default_platform(p, cx);
-                            },
-                        ))
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if self.default_publish_platforms.is_empty() {
-                                muted
-                            } else {
-                                theme.foreground
-                            })
-                            .child(selected_summary),
-                    )
-                    .when(draft_count > 0, |el| {
-                        el.child(
-                            Button::new("apply-default-platforms")
-                                .xsmall()
-                                .ghost()
-                                .label(t!("studio.apply_platforms_to_drafts").to_string())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.apply_default_platforms_to_drafts(cx);
-                                })),
-                        )
-                    }),
-            )
             .into_any_element()
     }
 
